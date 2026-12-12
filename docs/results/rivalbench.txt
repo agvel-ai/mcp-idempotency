@@ -1,0 +1,100 @@
+200 jobs x seeds 1..5, 8 callers (1 in d1/d2), up to 8 attempts, times scaled 1:100
+
+| scenario | strategy | calls | succeeded | wrong result | duplicate effects | silent false failure | outcome unknown | other failed | ok but no effect | sends/call |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| a: drop 10% + lose 20% | no retry | 1000 | 726 | 0 | 0 | 165 | 0 | 109 | 0 | 1.00 |
+| a: drop 10% + lose 20% | blind retry | 1000 | 1000 | 0 | 222 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | mcp-resile (retry policy on writes) | 1000 | 982 | 0 | 203 | 18 | 0 | 0 | 0 | 1.34 |
+| a: drop 10% + lose 20% | mcp-idempotency (Scope=tenant) | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | mcp-idempotency (Scope=tenant, TakeoverRerun) | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | mcp-idempotency (SingleTenant on a shared server) | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | ogdevhq/mcp-retry-safe | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | tripl3tr3s defaults + keyed resend | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | krish-shahh/mcp-idempotent + blind client | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | oscarbol09/mcp-redoubt (replay) + blind client | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| a: drop 10% + lose 20% | finemcp cache + blind client | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
+| b: concurrent duplicate, same key | no retry | 2000 | 2000 | 0 | 1000 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | blind retry | 2000 | 2000 | 0 | 1000 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-resile (retry policy on writes) | 2000 | 2000 | 0 | 1000 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant, TakeoverRerun) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-idempotency (SingleTenant on a shared server) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | ogdevhq/mcp-retry-safe | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.50 |
+| b: concurrent duplicate, same key | tripl3tr3s/mcp-tool-idempotency + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | tripl3tr3s defaults + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | krish-shahh/mcp-idempotent + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | oscarbol09/mcp-redoubt (replay) + blind client | 2000 | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | finemcp cache + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| c: attempt timeout < handler | no retry | 1000 | 700 | 0 | 0 | 300 | 0 | 0 | 0 | 1.00 |
+| c: attempt timeout < handler | blind retry | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | mcp-resile (retry policy on writes) | 1000 | 972 | 0 | 375 | 28 | 0 | 0 | 0 | 1.38 |
+| c: attempt timeout < handler | mcp-idempotency (Scope=tenant) | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
+| c: attempt timeout < handler | mcp-idempotency (Scope=tenant, TakeoverRerun) | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
+| c: attempt timeout < handler | mcp-idempotency (SingleTenant on a shared server) | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
+| c: attempt timeout < handler | ogdevhq/mcp-retry-safe | 1000 | 999 | 0 | 411 | 1 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 700 | 0 | 0 | 1 | 299 | 0 | 0 | 1.30 |
+| c: attempt timeout < handler | tripl3tr3s defaults + keyed resend | 1000 | 999 | 0 | 412 | 1 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | krish-shahh/mcp-idempotent + blind client | 1000 | 700 | 0 | 0 | 300 | 0 | 0 | 0 | 3.10 |
+| c: attempt timeout < handler | oscarbol09/mcp-redoubt (replay) + blind client | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | finemcp cache + blind client | 1000 | 999 | 0 | 412 | 1 | 0 | 0 | 0 | 1.41 |
+| d1: crash after effect, default store | no retry | 1000 | 896 | 0 | 0 | 104 | 0 | 0 | 0 | 1.00 |
+| d1: crash after effect, default store | blind retry | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | mcp-resile (retry policy on writes) | 1000 | 996 | 0 | 116 | 4 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | mcp-idempotency (Scope=tenant) | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | mcp-idempotency (Scope=tenant, TakeoverRerun) | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | mcp-idempotency (SingleTenant on a shared server) | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | ogdevhq/mcp-retry-safe | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | tripl3tr3s defaults + keyed resend | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | krish-shahh/mcp-idempotent + blind client | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | oscarbol09/mcp-redoubt (replay) + blind client | 1000 | 901 | 0 | 0 | 99 | 0 | 0 | 0 | 1.12 |
+| d1: crash after effect, default store | finemcp cache + blind client | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | no retry | 1000 | 896 | 0 | 0 | 104 | 0 | 0 | 0 | 1.00 |
+| d2: crash after effect, durable store | blind retry | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | mcp-resile (retry policy on writes) | 1000 | 996 | 0 | 116 | 4 | 0 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | mcp-idempotency (Scope=tenant) | 1000 | 898 | 0 | 0 | 0 | 102 | 0 | 0 | 1.43 |
+| d2: crash after effect, durable store | mcp-idempotency (Scope=tenant, TakeoverRerun) | 1000 | 988 | 0 | 102 | 0 | 12 | 0 | 0 | 1.45 |
+| d2: crash after effect, durable store | mcp-idempotency (SingleTenant on a shared server) | 1000 | 898 | 0 | 0 | 0 | 102 | 0 | 0 | 1.43 |
+| d2: crash after effect, durable store | ogdevhq/mcp-retry-safe | 1000 | 1000 | 0 | 111 | 0 | 0 | 0 | 0 | 1.24 |
+| d2: crash after effect, durable store | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 901 | 0 | 0 | 0 | 99 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | tripl3tr3s defaults + keyed resend | 1000 | 901 | 0 | 0 | 0 | 99 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | krish-shahh/mcp-idempotent + blind client | 1000 | 901 | 0 | 0 | 0 | 99 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | oscarbol09/mcp-redoubt (replay) + blind client | 1000 | 901 | 0 | 0 | 99 | 0 | 0 | 0 | 1.12 |
+| d2: crash after effect, durable store | finemcp cache + blind client | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
+| e: key reused, other args | no retry | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| e: key reused, other args | blind retry | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| e: key reused, other args | mcp-resile (retry policy on writes) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| e: key reused, other args | mcp-idempotency (Scope=tenant) | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 0 | 1.00 |
+| e: key reused, other args | mcp-idempotency (Scope=tenant, TakeoverRerun) | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 0 | 1.00 |
+| e: key reused, other args | mcp-idempotency (SingleTenant on a shared server) | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 0 | 1.00 |
+| e: key reused, other args | ogdevhq/mcp-retry-safe | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 0 | 1.00 |
+| e: key reused, other args | tripl3tr3s/mcp-tool-idempotency + keyed resend | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 0 | 1.00 |
+| e: key reused, other args | tripl3tr3s defaults + keyed resend | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 0 | 1.00 |
+| e: key reused, other args | krish-shahh/mcp-idempotent + blind client | 2000 | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 1.00 |
+| e: key reused, other args | oscarbol09/mcp-redoubt (replay) + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| e: key reused, other args | finemcp cache + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | no retry | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | blind retry | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | mcp-resile (retry policy on writes) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | mcp-idempotency (Scope=tenant) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | mcp-idempotency (Scope=tenant, TakeoverRerun) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | mcp-idempotency (SingleTenant on a shared server) | 2000 | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 1.00 |
+| f: two tenants, same key | ogdevhq/mcp-retry-safe | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | tripl3tr3s/mcp-tool-idempotency + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | tripl3tr3s defaults + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | krish-shahh/mcp-idempotent + blind client | 2000 | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 1.00 |
+| f: two tenants, same key | oscarbol09/mcp-redoubt (replay) + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| f: two tenants, same key | finemcp cache + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | no retry | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | blind retry | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | mcp-resile (retry policy on writes) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | mcp-idempotency (Scope=tenant) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | mcp-idempotency (Scope=tenant, TakeoverRerun) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | mcp-idempotency (SingleTenant on a shared server) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | ogdevhq/mcp-retry-safe | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | tripl3tr3s/mcp-tool-idempotency + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | tripl3tr3s defaults + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| g: two intended identical calls | krish-shahh/mcp-idempotent + blind client | 2000 | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 1.00 |
+| g: two intended identical calls | oscarbol09/mcp-redoubt (replay) + blind client | 2000 | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 1.00 |
+| g: two intended identical calls | finemcp cache + blind client | 2000 | 2000 | 1000 | 0 | 0 | 0 | 0 | 1000 | 1.00 |

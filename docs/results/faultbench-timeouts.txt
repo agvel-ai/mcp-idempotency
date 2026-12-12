@@ -1,0 +1,9 @@
+600 orders x 3 seeds, 16 callers, drop 0%, lose response 0%, up to 8 attempts, every third charge 20ms slower, attempt timeout 10ms
+
+| strategy | succeeded | outcome unknown | other errors | orders charged | duplicate charges | sends per order |
+|---|---:|---:|---:|---:|---:|---:|
+| no retry | 66.7% | 0.0% | 33.3% | 100.0% | 0 | 1.00 |
+| blind retry | 66.7% | 33.3% | 0.0% | 100.0% | 4200 | 3.33 |
+| keys, server without Dedupe | 66.7% | 33.3% | 0.0% | 100.0% | 0 | 1.00 |
+| keys + Dedupe | 66.7% | 33.3% | 0.0% | 100.0% | 0 | 1.33 |
+| blind retry, tool deduplicates by order id | 66.7% | 33.3% | 0.0% | 100.0% | 0 | 3.33 |
