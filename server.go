@@ -435,7 +435,15 @@ func (d *deduper) run(ctx context.Context, method string, req *mcp.CallToolReque
 			return nil, outcomeUnknown(key, "lost its lease to another call while running")
 		}
 		return nil, outcomeUnknown(key, "failed partway: "+errString(err, ctr))
-	case err != nil || ctr == nil || asksForInput(ctr):
+	case err == nil && ctr == nil:
+		// Another kind of result, such as a task handle: the call was
+		// accepted and may be running. It cannot be replayed, but a retry
+		// must not start it again.
+		if d.finish(ctx, tool, storeKey, key, rec.Token, resultNotKept, "not-kept") == errLost {
+			return nil, outcomeUnknown(key, "lost its lease to another call while running")
+		}
+		return res, nil
+	case err != nil || asksForInput(ctr):
 		// A protocol error (the call was refused before it ran), or a
 		// result that asks for more input.
 		d.release(ctx, tool, storeKey, key, rec.Token)
