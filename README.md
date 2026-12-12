@@ -1,16 +1,34 @@
-# mcp-idempotency
+<p align="center">
+  <img src="docs/assets/logo.svg" width="112" alt="mcp-idempotency logo">
+</p>
 
-Retry and idempotency keys for MCP tool calls, as middleware for the official
-Go SDK ([modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk)).
+<h1 align="center">mcp-idempotency</h1>
 
-An agent that calls a tool which charges a card, sends mail or writes a row
-cannot simply retry when the call fails. If the request reached the server and
-only the response was lost, a retry does the work twice. If it does not retry,
-it may report a failure for work that was done.
+<p align="center">
+  <b>Retry MCP tool calls without doing the work twice.</b><br>
+  Client retry and server deduplication, as middleware for the official Go SDK.
+</p>
 
-This package gives each write a key, has the server run each key at most once,
-and, when nobody can know whether a call acted, says so: the caller gets
-"outcome unknown" with the key, never a guess.
+<p align="center">
+  <img alt="Go 1.25" src="https://img.shields.io/badge/go-1.25-00ADD8">
+  <img alt="go-sdk v1.9.1" src="https://img.shields.io/badge/modelcontextprotocol%2Fgo--sdk-v1.9.1-0f172a">
+  <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-f59e0b">
+</p>
+
+An agent that calls `refund` and loses the response has two bad options: retry
+and maybe refund twice, or give up and report a failure for a refund that
+happened. mcp-idempotency removes the dilemma. Every write carries a key, the
+server runs each key at most once, and when nobody can know whether a call
+acted, the caller is told exactly that, with the key to reconcile.
+
+**1,000 orders × 5 seeds, with dropped requests and lost responses:** blind
+retry charged 1,229 duplicates; mcp-idempotency charged none, and every order
+succeeded.
+
+```go
+srv.AddReceivingMiddleware(idempotency.Dedupe(store, idempotency.DedupeOptions{Scope: idempotency.SingleTenant}))
+client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{}))
+```
 
 ```
 go get github.com/ashwingopalsamy/mcp-idempotency
@@ -29,7 +47,7 @@ go get github.com/ashwingopalsamy/mcp-idempotency
   two writes. The effect happens exactly once only when the handler commits
   both together, or passes the key (`KeyFromContext`) or fence
   (`CallInfo.Fence`) to a backend that deduplicates.
-- **No durable store is shipped.** `MemoryStore` forgets everything on restart.
+- **No durable store ships yet.** `MemoryStore` forgets everything on restart.
   Production needs a `Store` on a shared database; `storetest` checks one.
 
 ## Measured
