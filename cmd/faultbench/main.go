@@ -1,8 +1,10 @@
 // Command faultbench charges orders through an MCP tool while dropping
 // requests and losing responses, and counts what each retry strategy does
-// to the ledger. Every run is seeded, so the table is reproducible.
+// to the ledger. Faults are seeded, so the network table is reproducible;
+// the slow-handler table depends on timing as well.
 //
 //	go run ./cmd/faultbench -orders 1000 -drop 0.1 -lose 0.2 -seeds 5
+//	go run ./cmd/faultbench -drop 0 -lose 0 -slow 20ms -timeout 10ms
 package main
 
 import (
@@ -37,6 +39,16 @@ func (l *ledger) add(order string) {
 	l.mu.Unlock()
 }
 
+// addOnce charges an order only if it was never charged: a tool whose own
+// backend deduplicates by a natural key.
+func (l *ledger) addOnce(order string) {
+	l.mu.Lock()
+	if l.n[order] == 0 {
+		l.n[order] = 1
+	}
+	l.mu.Unlock()
+}
+
 func (l *ledger) stats() (charged, dups int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -48,9 +60,16 @@ func (l *ledger) stats() (charged, dups int) {
 }
 
 type strategy struct {
-	name   string
-	retry  *idempotency.RetryOptions
-	dedupe bool
+	name    string
+	retry   *idempotency.RetryOptions
+	dedupe  bool
+	natural bool // the tool deduplicates by order id itself
+}
+
+type scenario struct {
+	rates   faults.Rates
+	slow    time.Duration // every third order's handler takes this long after charging
+	timeout time.Duration // per-attempt timeout on the client
 }
 
 type result struct {
@@ -58,7 +77,7 @@ type result struct {
 	sends                              int64
 }
 
-func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (result, error) {
+func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, error) {
 	ctx := context.Background()
 	l := &ledger{n: map[string]int{}}
 
@@ -67,14 +86,29 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 	destructive := true
 	mcp.AddTool(srv, &mcp.Tool{Name: "charge", Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive}},
 		func(ctx context.Context, req *mcp.CallToolRequest, in chargeIn) (*mcp.CallToolResult, any, error) {
-			l.add(in.OrderID)
+			if s.natural {
+				l.addOnce(in.OrderID)
+			} else {
+				l.add(in.OrderID)
+			}
+			var n int
+			fmt.Sscanf(in.OrderID, "o%d", &n)
+			if sc.slow > 0 && n%3 == 0 {
+				// Charged; now writing the receipt. A caller that gives up
+				// cancels this, and the handler reports the cancellation.
+				select {
+				case <-time.After(sc.slow):
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			}
 			return nil, nil, nil
 		})
 	if s.dedupe {
 		srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{Scope: idempotency.SingleTenant}))
 	}
 
-	inj := faults.New(rates, seed)
+	inj := faults.New(sc.rates, seed)
 	var sends atomic.Int64
 	count := func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -89,6 +123,7 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 	if s.retry != nil {
 		o := *s.retry
 		o.Seed = seed
+		o.AttemptTimeout = sc.timeout
 		mws = append(mws, idempotency.Retry(o))
 	}
 	client.AddSendingMiddleware(append(mws, count, inj.Middleware())...)
@@ -116,8 +151,13 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge",
+				cctx, cancel := ctx, context.CancelFunc(func() {})
+				if s.retry == nil && sc.timeout > 0 {
+					cctx, cancel = context.WithTimeout(ctx, sc.timeout)
+				}
+				_, err := cs.CallTool(cctx, &mcp.CallToolParams{Name: "charge",
 					Arguments: chargeIn{OrderID: fmt.Sprintf("o%d", i), AmountMinor: 1250}})
+				cancel()
 				switch {
 				case err == nil:
 					ok.Add(1)
@@ -145,6 +185,8 @@ func main() {
 	lose := flag.Float64("lose", 0.2, "chance a response is lost after the server ran the call")
 	seeds := flag.Int("seeds", 5, "runs per strategy, seeds 1..n")
 	attempts := flag.Int("attempts", 8, "max attempts for retrying strategies")
+	slow := flag.Duration("slow", 0, "extra time every third charge takes after charging")
+	timeout := flag.Duration("timeout", 0, "per-attempt timeout on the client")
 	flag.Parse()
 
 	base := idempotency.RetryOptions{MaxAttempts: *attempts, BaseDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond}
@@ -155,18 +197,23 @@ func main() {
 		{name: "blind retry", retry: &blind},
 		{name: "keys, server without Dedupe", retry: &base},
 		{name: "keys + Dedupe", retry: &base, dedupe: true},
+		{name: "blind retry, tool deduplicates by order id", retry: &blind, natural: true},
 	}
 
-	rates := faults.Rates{Drop: *drop, LoseResponse: *lose}
-	fmt.Printf("%d orders x %d seeds, %d callers, drop %.0f%%, lose response %.0f%%, up to %d attempts\n\n",
+	sc := scenario{rates: faults.Rates{Drop: *drop, LoseResponse: *lose}, slow: *slow, timeout: *timeout}
+	fmt.Printf("%d orders x %d seeds, %d callers, drop %.0f%%, lose response %.0f%%, up to %d attempts",
 		*orders, *seeds, *workers, *drop*100, *lose*100, *attempts)
+	if *slow > 0 || *timeout > 0 {
+		fmt.Printf(", every third charge %v slower, attempt timeout %v", *slow, *timeout)
+	}
+	fmt.Print("\n\n")
 	fmt.Println("| strategy | succeeded | outcome unknown | other errors | orders charged | duplicate charges | sends per order |")
 	fmt.Println("|---|---:|---:|---:|---:|---:|---:|")
 	total := *orders * *seeds
 	for _, s := range strategies {
 		var sum result
 		for seed := 1; seed <= *seeds; seed++ {
-			r, err := run(s, *orders, *workers, rates, uint64(seed))
+			r, err := run(s, *orders, *workers, sc, uint64(seed))
 			if err != nil {
 				log.Fatal(err)
 			}
