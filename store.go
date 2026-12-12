@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"context"
@@ -53,7 +53,7 @@ type Record struct {
 // ErrNotHolder is returned by Extend, Complete and Release when token no
 // longer holds the key, because its lease ran out and another caller took
 // the key over.
-var ErrNotHolder = errors.New("mcpretry: lease lost to another holder")
+var ErrNotHolder = errors.New("idempotency: lease lost to another holder")
 
 // Store keeps idempotency records. Implementations must make Acquire atomic
 // per key: of two concurrent callers, exactly one sees Acquired.
@@ -121,7 +121,7 @@ func (s *MemoryStore) Len() int {
 func newToken() string {
 	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		panic("mcpretry: crypto/rand: " + err.Error())
+		panic("idempotency: crypto/rand: " + err.Error())
 	}
 	return hex.EncodeToString(b[:])
 }

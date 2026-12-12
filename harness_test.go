@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ashwingopalsamy/mcpretry/faults"
+	"github.com/ashwingopalsamy/mcp-idempotency/faults"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

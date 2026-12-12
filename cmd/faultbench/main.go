@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ashwingopalsamy/mcpretry"
-	"github.com/ashwingopalsamy/mcpretry/faults"
+	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/ashwingopalsamy/mcp-idempotency/faults"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -49,7 +49,7 @@ func (l *ledger) stats() (charged, dups int) {
 
 type strategy struct {
 	name   string
-	retry  *mcpretry.RetryOptions
+	retry  *idempotency.RetryOptions
 	dedupe bool
 }
 
@@ -64,7 +64,7 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
 	if s.dedupe {
-		mcpretry.Advertise(caps)
+		idempotency.Advertise(caps)
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
 	destructive := true
@@ -74,7 +74,7 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 			return nil, nil, nil
 		})
 	if s.dedupe {
-		srv.AddReceivingMiddleware(mcpretry.Dedupe(mcpretry.NewMemoryStore(), mcpretry.DedupeOptions{}))
+		srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{}))
 	}
 
 	inj := faults.New(rates, seed)
@@ -92,7 +92,7 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 	if s.retry != nil {
 		o := *s.retry
 		o.Seed = seed
-		mws = append(mws, mcpretry.Retry(o))
+		mws = append(mws, idempotency.Retry(o))
 	}
 	client.AddSendingMiddleware(append(mws, count, inj.Middleware())...)
 
@@ -124,7 +124,7 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 				switch {
 				case err == nil:
 					ok.Add(1)
-				case errors.Is(err, mcpretry.ErrOutcomeUnknown):
+				case errors.Is(err, idempotency.ErrOutcomeUnknown):
 					unknown.Add(1)
 				default:
 					failed.Add(1)
@@ -150,14 +150,14 @@ func main() {
 	attempts := flag.Int("attempts", 8, "max attempts for retrying strategies")
 	flag.Parse()
 
-	base := mcpretry.RetryOptions{MaxAttempts: *attempts, BaseDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond}
+	base := idempotency.RetryOptions{MaxAttempts: *attempts, BaseDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond}
 	blind := base
-	blind.Tools = map[string]mcpretry.ToolPolicy{"charge": {Idempotent: true}}
+	blind.Tools = map[string]idempotency.ToolPolicy{"charge": {Idempotent: true}}
 	strategies := []strategy{
 		{name: "no retry", retry: nil},
 		{name: "blind retry", retry: &blind},
-		{name: "mcpretry, server without Dedupe", retry: &base},
-		{name: "mcpretry + Dedupe", retry: &base, dedupe: true},
+		{name: "keys, server without Dedupe", retry: &base},
+		{name: "keys + Dedupe", retry: &base, dedupe: true},
 	}
 
 	rates := faults.Rates{Drop: *drop, LoseResponse: *lose}

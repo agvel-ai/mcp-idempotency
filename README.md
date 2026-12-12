@@ -1,4 +1,4 @@
-# mcpretry
+# mcp-idempotency
 
 Retries and idempotency keys for MCP tool calls, as middleware for the official
 [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk).
@@ -23,7 +23,7 @@ Either half works alone. Together they give exactly-once effects under
 request and response loss.
 
 ```
-go get github.com/ashwingopalsamy/mcpretry
+go get github.com/ashwingopalsamy/mcp-idempotency
 ```
 
 ## Results
@@ -62,7 +62,7 @@ Server:
 
 ```go
 caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
-mcpretry.Advertise(caps) // tells clients that keys are honoured
+idempotency.Advertise(caps) // tells clients that keys are honoured
 srv := mcp.NewServer(impl, &mcp.ServerOptions{Capabilities: caps})
 
 mcp.AddTool(srv, &mcp.Tool{
@@ -70,7 +70,7 @@ mcp.AddTool(srv, &mcp.Tool{
 	Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
 }, refund)
 
-srv.AddReceivingMiddleware(mcpretry.Dedupe(store, mcpretry.DedupeOptions{
+srv.AddReceivingMiddleware(idempotency.Dedupe(store, idempotency.DedupeOptions{
 	Scope: tenantFromRequest, // keys are namespaced per caller
 }))
 ```
@@ -79,24 +79,24 @@ Client:
 
 ```go
 client := mcp.NewClient(impl, nil)
-client.AddSendingMiddleware(mcpretry.Retry(mcpretry.RetryOptions{
+client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{
 	MaxAttempts: 5,
 	MaxElapsed:  30 * time.Second,
 }))
 cs, _ := client.Connect(ctx, transport, nil)
 cs.ListTools(ctx, nil) // Retry learns each tool's annotations from this
 
-ctx = mcpretry.WithKey(ctx, "refund-"+chargeID) // optional: your own key
+ctx = idempotency.WithKey(ctx, "refund-"+chargeID) // optional: your own key
 res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "refund", Arguments: args})
 
-var unknown *mcpretry.OutcomeUnknownError
+var unknown *idempotency.OutcomeUnknownError
 if errors.As(err, &unknown) {
 	// The refund may or may not have happened. Look it up, or call again
 	// later with unknown.Key. Never call again with a new key.
 }
 ```
 
-Inside a tool handler, `mcpretry.KeyFromContext(ctx)` returns the key, to pass
+Inside a tool handler, `idempotency.KeyFromContext(ctx)` returns the key, to pass
 on to a payment provider or database that takes one of its own.
 
 `example_test.go` is a complete program.
@@ -119,7 +119,7 @@ Retry decides per tool, from the tool's MCP annotations or from
 A tool counts as deduplicated if the server advertises the capability
 (`Advertise`, which can name the tools it covers), if that tool has already
 echoed a key status on a result, or if you set
-`Dedupe: mcpretry.DedupeAssumed`. The SDK reports HTTP failures such as a 502
+`Dedupe: idempotency.DedupeAssumed`. The SDK reports HTTP failures such as a 502
 from a gateway as JSON-RPC error `-32005` from its own transport; Retry treats
 that, like a dropped connection, as no answer, because the server may have run
 the call. Waits use capped exponential backoff with

@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"context"
@@ -235,7 +235,7 @@ func TestUnlistedToolIsTreatedAsWrite(t *testing.T) {
 func TestToolPolicyOverride(t *testing.T) {
 	h := newHarness()
 	// Declaring a non-idempotent write idempotent makes the client retry it
-	// blindly: this is the bug mcpretry exists to prevent.
+	// blindly: this is the bug this package exists to prevent.
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{Tools: map[string]ToolPolicy{"charge": {Idempotent: true}}})}, 1)
 	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")}); err != nil {
 		t.Fatal(err)

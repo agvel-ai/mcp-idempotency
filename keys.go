@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/ashwingopalsamy/mcpretry/internal/jcs"
+	"github.com/ashwingopalsamy/mcp-idempotency/internal/jcs"
 )
 
 // MetaKey is the _meta property that carries an idempotency key on a
@@ -99,7 +99,7 @@ func canonicalArgs(args any) ([]byte, error) {
 	default:
 		b, err := json.Marshal(a)
 		if err != nil {
-			return nil, fmt.Errorf("mcpretry: marshal arguments: %w", err)
+			return nil, fmt.Errorf("idempotency: marshal arguments: %w", err)
 		}
 		raw = b
 	}
@@ -126,7 +126,7 @@ func writeField(w writer, s string) {
 func randomKey() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		panic("mcpretry: crypto/rand: " + err.Error())
+		panic("idempotency: crypto/rand: " + err.Error())
 	}
 	return "mcpk_" + hex.EncodeToString(b[:])
 }

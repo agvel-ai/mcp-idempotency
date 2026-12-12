@@ -1,8 +1,8 @@
-// Package mcpretry makes MCP tool calls safe to retry.
+// Package idempotency makes MCP tool calls safe to retry.
 //
 // An agent that calls a tool which moves money, sends mail or writes a row
 // cannot simply retry when the call fails: if the request reached the server
-// and only the response was lost, a retry does the work twice. mcpretry
+// and only the response was lost, a retry does the work twice. This package
 // solves this with two middlewares for the official Go SDK
 // (github.com/modelcontextprotocol/go-sdk):
 //
@@ -25,4 +25,4 @@
 // read it with [KeyFromContext] and pass it to a downstream API that has its
 // own idempotency keys, which closes the last gap: a server that crashes after
 // the side effect but before saving the result.
-package mcpretry
+package idempotency

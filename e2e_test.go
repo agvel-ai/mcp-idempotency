@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ashwingopalsamy/mcpretry/faults"
+	"github.com/ashwingopalsamy/mcp-idempotency/faults"
 )
 
 // runOrders charges n distinct orders with the given concurrency and

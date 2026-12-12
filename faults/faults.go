@@ -42,7 +42,7 @@ type Counts struct {
 // Injector is client sending middleware that injects faults. Install it
 // after (inside) the retry middleware, so each attempt rolls on its own:
 //
-//	client.AddSendingMiddleware(mcpretry.Retry(opts), inj.Middleware())
+//	client.AddSendingMiddleware(idempotency.Retry(opts), inj.Middleware())
 type Injector struct {
 	rates Rates
 	// Only, if set, limits faults to the named tools.

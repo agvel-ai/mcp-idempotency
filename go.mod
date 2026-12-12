@@ -1,4 +1,4 @@
-module github.com/ashwingopalsamy/mcpretry
+module github.com/ashwingopalsamy/mcp-idempotency
 
 go 1.25.0
 

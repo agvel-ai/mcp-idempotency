@@ -1,4 +1,4 @@
-package mcpretry_test
+package idempotency_test
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/ashwingopalsamy/mcpretry"
+	"github.com/ashwingopalsamy/mcp-idempotency"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -24,7 +24,7 @@ func Example() {
 
 	// Server.
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
-	mcpretry.Advertise(caps)
+	idempotency.Advertise(caps)
 	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
 	refunds := 0
 	mcp.AddTool(srv, &mcp.Tool{
@@ -33,15 +33,15 @@ func Example() {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in refundIn) (*mcp.CallToolResult, any, error) {
 		// Pass the key on to the payment provider too, so a crash between
 		// its side effect and the store's write is still safe.
-		_ = mcpretry.KeyFromContext(ctx)
+		_ = idempotency.KeyFromContext(ctx)
 		refunds++
 		return nil, map[string]any{"refund_id": "re_1"}, nil
 	})
-	srv.AddReceivingMiddleware(mcpretry.Dedupe(mcpretry.NewMemoryStore(), mcpretry.DedupeOptions{}))
+	srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{}))
 
 	// Client.
 	client := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil)
-	client.AddSendingMiddleware(mcpretry.Retry(mcpretry.RetryOptions{
+	client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{
 		MaxAttempts: 5,
 		MaxElapsed:  30 * time.Second,
 	}))
@@ -57,11 +57,11 @@ func Example() {
 	cs.ListTools(ctx, nil) // lets Retry learn each tool's annotations
 
 	// The agent supplies the key, so a restarted run reuses it.
-	call := mcpretry.WithKey(ctx, "refund-ch_123")
+	call := idempotency.WithKey(ctx, "refund-ch_123")
 	args := refundIn{ChargeID: "ch_123", AmountMinor: 500}
 	for range 2 {
 		res, err := cs.CallTool(call, &mcp.CallToolParams{Name: "refund", Arguments: args})
-		var unknown *mcpretry.OutcomeUnknownError
+		var unknown *idempotency.OutcomeUnknownError
 		switch {
 		case errors.As(err, &unknown):
 			// Retries ran out with no answer. Reconcile with the same key
@@ -70,7 +70,7 @@ func Example() {
 		case err != nil:
 			log.Fatal(err)
 		default:
-			fmt.Println(res.Meta[mcpretry.MetaStatus])
+			fmt.Println(res.Meta[idempotency.MetaStatus])
 		}
 	}
 	fmt.Println("refunds:", refunds)
@@ -83,8 +83,8 @@ func Example() {
 func ExampleDeriveKey() {
 	// The same run, tool and arguments give the same key, whatever the
 	// order of fields or how a number is written.
-	a, _ := mcpretry.DeriveKey("run-42", "refund", map[string]any{"charge_id": "ch_1", "amount_minor": 500})
-	b, _ := mcpretry.DeriveKey("run-42", "refund", map[string]any{"amount_minor": 5e2, "charge_id": "ch_1"})
+	a, _ := idempotency.DeriveKey("run-42", "refund", map[string]any{"charge_id": "ch_1", "amount_minor": 500})
+	b, _ := idempotency.DeriveKey("run-42", "refund", map[string]any{"amount_minor": 5e2, "charge_id": "ch_1"})
 	fmt.Println(a == b, len(a))
 	// Output: true 37
 }

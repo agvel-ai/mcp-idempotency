@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"context"

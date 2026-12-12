@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"errors"
@@ -25,7 +25,7 @@ const (
 )
 
 // ErrOutcomeUnknown matches every [*OutcomeUnknownError] with errors.Is.
-var ErrOutcomeUnknown = errors.New("mcpretry: tool call outcome unknown")
+var ErrOutcomeUnknown = errors.New("idempotency: tool call outcome unknown")
 
 // OutcomeUnknownError reports a tools/call that may or may not have taken
 // effect: the request may have reached the server, and no result came back.
@@ -49,7 +49,7 @@ func (e *OutcomeUnknownError) Error() string {
 	if k == "" {
 		k = "none"
 	}
-	return fmt.Sprintf("mcpretry: outcome of %s unknown after %d attempt(s) (%s, key %s): %v",
+	return fmt.Sprintf("idempotency: outcome of %s unknown after %d attempt(s) (%s, key %s): %v",
 		e.Tool, e.Attempts, e.Reason, k, e.Err)
 }
 

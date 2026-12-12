@@ -1,4 +1,4 @@
-package mcpretry
+package idempotency
 
 import (
 	"bytes"
@@ -222,7 +222,7 @@ func (d *deduper) waitFor(ctx context.Context, key string, wait time.Duration) e
 
 // unknownOutcome is stored in place of a result when a call was interrupted
 // after it may have acted. It is not JSON, so no result can collide with it.
-var unknownOutcome = []byte("mcpretry: outcome unknown")
+var unknownOutcome = []byte("idempotency: outcome unknown")
 
 // storeCtx bounds a store call that must outlive the request's context.
 func (d *deduper) storeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
