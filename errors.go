@@ -1,0 +1,56 @@
+package mcpretry
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// JSON-RPC error codes the server middleware returns. They sit in the
+// implementation-defined server range (-32000 to -32099) of JSON-RPC 2.0.
+const (
+	// CodeInProgress means another call with the same key is still running.
+	// The error data holds {"retryAfterMs": n}. Retrying with the same key
+	// is always safe.
+	CodeInProgress = -32061
+	// CodeKeyConflict means the key was used before with a different tool
+	// or different arguments. It is a client bug and is never retried.
+	CodeKeyConflict = -32062
+	// CodeOutcomeUnknown means an earlier call with this key was
+	// interrupted on the server (cancelled, panicked or failed after it may
+	// have acted), so the server itself does not know whether it took
+	// effect. It is never retried: reconcile before calling again with a
+	// new key.
+	CodeOutcomeUnknown = -32063
+)
+
+// ErrOutcomeUnknown matches every [*OutcomeUnknownError] with errors.Is.
+var ErrOutcomeUnknown = errors.New("mcpretry: tool call outcome unknown")
+
+// OutcomeUnknownError reports a tools/call that may or may not have taken
+// effect: the request may have reached the server, and no result came back.
+// The client did not retry, or ran out of attempts, because a retry was not
+// provably safe. Keep Key: calling the tool again with [WithKey] and the same
+// arguments returns the first result if the server deduplicates keys.
+type OutcomeUnknownError struct {
+	Tool     string
+	Key      string // "" if the call carried no key
+	Attempts int
+	Elapsed  time.Duration
+	// Reason says why the client stopped: "not retryable", "attempts
+	// exhausted", "deadline", "connection closed" or "interrupted on the
+	// server".
+	Reason string
+	Err    error // the last error
+}
+
+func (e *OutcomeUnknownError) Error() string {
+	k := e.Key
+	if k == "" {
+		k = "none"
+	}
+	return fmt.Sprintf("mcpretry: outcome of %s unknown after %d attempt(s) (%s, key %s): %v",
+		e.Tool, e.Attempts, e.Reason, k, e.Err)
+}
+
+func (e *OutcomeUnknownError) Unwrap() []error { return []error{ErrOutcomeUnknown, e.Err} }
