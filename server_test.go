@@ -1,0 +1,408 @@
+package mcpretry
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func keyed(ctx context.Context, cs *mcp.ClientSession, key string, args map[string]any) (*mcp.CallToolResult, error) {
+	return cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: args, Meta: mcp.Meta{MetaKey: key}})
+}
+
+func structured(t *testing.T, r *mcp.CallToolResult) chargeOut {
+	t.Helper()
+	b, _ := json.Marshal(r.StructuredContent)
+	var out chargeOut
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestConcurrentDuplicatesRunOnce(t *testing.T) {
+	h := newHarness()
+	h.slow = 50 * time.Millisecond
+	var mu sync.Mutex
+	events := map[string]int{}
+	h.dedupeEvent = func(e DedupeEvent) { mu.Lock(); events[e.Outcome]++; mu.Unlock() }
+	cs := h.connect(t, setup{dedupe: true})
+	const n = 20
+	ids := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := keyed(context.Background(), cs, "k1", chargeArgs("o1"))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ids[i] = structured(t, res).ChargeID
+		}()
+	}
+	wg.Wait()
+	if got := h.ledger.count("o1"); got != 1 {
+		t.Fatalf("charged %d times, want 1", got)
+	}
+	for _, id := range ids {
+		if id != ids[0] {
+			t.Fatalf("results differ: %v", ids)
+		}
+	}
+	if events["executed"] != 1 || events["replayed"] != n-1 {
+		t.Fatalf("events = %v", events)
+	}
+}
+
+func TestKeyConflict(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true})
+	ctx := context.Background()
+	if _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := keyed(ctx, cs, "k1", chargeArgs("o2"))
+	var we *jsonrpc.Error
+	if !errors.As(err, &we) || we.Code != CodeKeyConflict {
+		t.Fatalf("err = %v, want key conflict", err)
+	}
+	// Free text that does not change intent still counts: the server cannot
+	// know which fields matter, so the client must keep arguments stable.
+	args := chargeArgs("o1")
+	args["note"] = "again"
+	if _, err := keyed(ctx, cs, "k1", args); !errors.As(err, &we) || we.Code != CodeKeyConflict {
+		t.Fatalf("note change: err = %v", err)
+	}
+	if h.ledger.count("o2") != 0 {
+		t.Fatal("conflicting call ran")
+	}
+}
+
+func TestEquivalentArgumentsReplay(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true})
+	ctx := context.Background()
+	if _, err := keyed(ctx, cs, "k1", map[string]any{"order_id": "o1", "amount_minor": 1250}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := keyed(ctx, cs, "k1", map[string]any{"amount_minor": 1.25e3, "order_id": "o1"})
+	if err != nil || res.Meta[MetaStatus] != StatusReplayed {
+		t.Fatalf("status %v err %v", res.Meta[MetaStatus], err)
+	}
+}
+
+func TestInProgressError(t *testing.T) {
+	h := newHarness()
+	h.slow = 300 * time.Millisecond
+	cs := h.connect(t, setup{dedupe: true, dopts: DedupeOptions{InFlightWait: 20 * time.Millisecond}})
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() { _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); done <- err }()
+	time.Sleep(50 * time.Millisecond)
+	_, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
+	var we *jsonrpc.Error
+	if !errors.As(err, &we) || we.Code != CodeInProgress || retryAfter(we) != 20*time.Millisecond {
+		t.Fatalf("err = %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if h.ledger.count("o1") != 1 {
+		t.Fatal("ran twice")
+	}
+}
+
+func TestRetryWaitsOutInProgress(t *testing.T) {
+	h := newHarness()
+	h.slow = 150 * time.Millisecond
+	opts := RetryOptions{MaxAttempts: 20, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond, Seed: 1}
+	cs := h.connect(t, setup{dedupe: true, dopts: DedupeOptions{InFlightWait: 10 * time.Millisecond}, retry: &opts})
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() { _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); done <- err }()
+	time.Sleep(30 * time.Millisecond)
+	res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Meta[MetaStatus] != StatusReplayed {
+		t.Fatalf("status = %v", res.Meta[MetaStatus])
+	}
+	<-done
+	if h.ledger.count("o1") != 1 {
+		t.Fatal("ran twice")
+	}
+}
+
+func TestErrorResultsAreNotStored(t *testing.T) {
+	h := newHarness()
+	h.retryableN.Store(1)
+	cs := h.connect(t, setup{dedupe: true})
+	ctx := context.Background()
+	call := func() *mcp.CallToolResult {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "flaky", Arguments: map[string]any{"account": "a"}, Meta: mcp.Meta{MetaKey: "k"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if r := call(); !r.IsError || r.Meta[MetaStatus] != StatusExecuted {
+		t.Fatalf("first: %+v", r)
+	}
+	if r := call(); r.IsError || r.Meta[MetaStatus] != StatusExecuted {
+		t.Fatalf("second should run again and succeed: %+v", r)
+	}
+	if r := call(); r.Meta[MetaStatus] != StatusReplayed {
+		t.Fatalf("third should replay: %+v", r)
+	}
+}
+
+func TestTTLExpiry(t *testing.T) {
+	h := newHarness()
+	store := NewMemoryStore()
+	now := time.Unix(1_800_000_000, 0)
+	var mu sync.Mutex
+	store.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{TTL: time.Hour}})
+	ctx := context.Background()
+	keyed(ctx, cs, "k1", chargeArgs("o1"))
+	mu.Lock()
+	now = now.Add(59 * time.Minute)
+	mu.Unlock()
+	if r, _ := keyed(ctx, cs, "k1", chargeArgs("o1")); r.Meta[MetaStatus] != StatusReplayed {
+		t.Fatal("want replay inside TTL")
+	}
+	mu.Lock()
+	now = now.Add(2 * time.Minute)
+	mu.Unlock()
+	if r, _ := keyed(ctx, cs, "k1", chargeArgs("o1")); r.Meta[MetaStatus] != StatusExecuted {
+		t.Fatal("want a fresh run after TTL")
+	}
+	if h.ledger.count("o1") != 2 {
+		t.Fatalf("charged %d", h.ledger.count("o1"))
+	}
+}
+
+func TestTakeOverAfterLeaseLapses(t *testing.T) {
+	h := newHarness()
+	store := NewMemoryStore()
+	now := time.Unix(1_800_000_000, 0)
+	var mu sync.Mutex
+	store.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{Lease: 10 * time.Second, InFlightWait: 10 * time.Millisecond}})
+	ctx := context.Background()
+	// A holder that died mid-call: it acquired the key and never finished.
+	fp, _ := Fingerprint("charge", chargeArgs("o1"))
+	if rec, _ := store.Acquire(ctx, "k1", fp, 10*time.Second); rec.State != Acquired {
+		t.Fatal("setup")
+	}
+	if _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); err == nil {
+		t.Fatal("want in-progress while the lease lives")
+	}
+	mu.Lock()
+	now = now.Add(11 * time.Second)
+	mu.Unlock()
+	res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
+	if err != nil || res.Meta[MetaStatus] != StatusExecuted {
+		t.Fatalf("res %v err %v", res, err)
+	}
+	v, _ := h.keysSeen.Load("k1")
+	if info := v.(CallInfo); !info.TakenOver {
+		t.Fatalf("handler info = %+v, want TakenOver", info)
+	}
+}
+
+func TestLeaseRenewedWhileHandlerRuns(t *testing.T) {
+	h := newHarness()
+	h.slow = 200 * time.Millisecond
+	var mu sync.Mutex
+	events := map[string]int{}
+	h.dedupeEvent = func(e DedupeEvent) { mu.Lock(); events[e.Outcome]++; mu.Unlock() }
+	cs := h.connect(t, setup{dedupe: true, dopts: DedupeOptions{Lease: 30 * time.Millisecond, InFlightWait: time.Second}})
+	ctx := context.Background()
+	done := make(chan struct{})
+	go func() { keyed(ctx, cs, "k1", chargeArgs("o1")); close(done) }()
+	time.Sleep(100 * time.Millisecond) // well past one lease
+	res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
+	<-done
+	if err != nil || res.Meta[MetaStatus] != StatusReplayed {
+		t.Fatalf("status %v err %v", res.Meta[MetaStatus], err)
+	}
+	if h.ledger.count("o1") != 1 || events["taken-over"] != 0 {
+		t.Fatalf("charged %d, events %v", h.ledger.count("o1"), events)
+	}
+}
+
+func TestScopeSeparatesTenants(t *testing.T) {
+	h := newHarness()
+	scope := func(ctx context.Context, req *mcp.CallToolRequest) string {
+		s, _ := req.Params.Meta["tenant"].(string)
+		return s
+	}
+	cs := h.connect(t, setup{dedupe: true, dopts: DedupeOptions{Scope: scope}})
+	ctx := context.Background()
+	for _, tenant := range []string{"acme", "globex"} {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o-" + tenant),
+			Meta: mcp.Meta{MetaKey: "same-key", "tenant": tenant}})
+		if err != nil || res.Meta[MetaStatus] != StatusExecuted {
+			t.Fatalf("%s: status %v err %v", tenant, res.Meta[MetaStatus], err)
+		}
+	}
+}
+
+func TestKeyTooLong(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true})
+	long := make([]byte, MaxKeyLen+1)
+	for i := range long {
+		long[i] = 'k'
+	}
+	_, err := keyed(context.Background(), cs, string(long), chargeArgs("o1"))
+	var we *jsonrpc.Error
+	if !errors.As(err, &we) || we.Code != jsonrpc.CodeInvalidParams {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestUnkeyedCallsPassThrough(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true})
+	for range 2 {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+		if err != nil || res.Meta[MetaStatus] != nil {
+			t.Fatalf("res %v err %v", res, err)
+		}
+	}
+	if h.ledger.count("o1") != 2 {
+		t.Fatal("unkeyed calls must not be deduplicated")
+	}
+}
+
+func TestInputRequiredIsNotStored(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{})})
+	ctx := WithKey(context.Background(), "two-step-1")
+	for i, want := range []string{StatusExecuted, StatusReplayed} {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "two_step", Arguments: map[string]any{"account": "a"}})
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if res.Meta[MetaStatus] != want {
+			t.Fatalf("call %d: status %v, want %s", i, res.Meta[MetaStatus], want)
+		}
+	}
+	if got := h.mrtrCalls.Load(); got != 1 {
+		t.Fatalf("second step ran %d times, want 1", got)
+	}
+}
+
+// The SDK does not recover handler panics, so test the middleware directly.
+func TestPanicMarksOutcomeUnknown(t *testing.T) {
+	store := NewMemoryStore()
+	mw := Dedupe(store, DedupeOptions{})
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("want panic")
+			}
+		}()
+		mw(func(context.Context, string, mcp.Request) (mcp.Result, error) { panic("boom") })(context.Background(), "tools/call", req)
+	}()
+	ran := false
+	_, err := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		ran = true
+		return &mcp.CallToolResult{}, nil
+	})(context.Background(), "tools/call", req)
+	var we *jsonrpc.Error
+	if ran || !errors.As(err, &we) || we.Code != CodeOutcomeUnknown {
+		t.Fatalf("ran %v err %v", ran, err)
+	}
+}
+
+// A plain (non JSON-RPC) error says nothing about whether the tool acted.
+func TestHandlerErrorMarksOutcomeUnknown(t *testing.T) {
+	mw := Dedupe(NewMemoryStore(), DedupeOptions{})
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
+	h := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) { return nil, errors.New("db timeout") })
+	h(context.Background(), "tools/call", req)
+	_, err := h(context.Background(), "tools/call", req)
+	var we *jsonrpc.Error
+	if !errors.As(err, &we) || we.Code != CodeOutcomeUnknown {
+		t.Fatalf("err %v", err)
+	}
+	// A JSON-RPC error means the call was rejected before it ran.
+	mw2 := Dedupe(NewMemoryStore(), DedupeOptions{})
+	calls := 0
+	h2 := mw2(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		calls++
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "bad"}
+	})
+	h2(context.Background(), "tools/call", req)
+	h2(context.Background(), "tools/call", req)
+	if calls != 2 {
+		t.Fatalf("rejected call not released: %d runs", calls)
+	}
+}
+
+func TestErrorResultsAreReplayed(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true})
+	ctx := context.Background()
+	p := &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"order_id": "o1"}, Meta: mcp.Meta{MetaKey: "k"}}
+	// amount_minor missing: the SDK returns a validation error result.
+	for i, want := range []string{StatusExecuted, StatusReplayed} {
+		res, err := cs.CallTool(ctx, p)
+		if err != nil || !res.IsError || res.Meta[MetaStatus] != want {
+			t.Fatalf("call %d: %+v %v", i, res, err)
+		}
+	}
+}
+
+// A client that gives up on an attempt cancels it on the server. If the
+// handler stops on that cancellation, nobody knows whether it acted, and a
+// retry must not run it again.
+func TestCancelledCallIsNotRunAgain(t *testing.T) {
+	h := newHarness()
+	h.slow = 300 * time.Millisecond
+	opts := RetryOptions{MaxAttempts: 5, AttemptTimeout: 40 * time.Millisecond, BaseDelay: time.Millisecond, Seed: 1}
+	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: &opts})
+	_, err := cs.CallTool(context.Background(), callCharge("o1"))
+	var unknown *OutcomeUnknownError
+	if !errors.As(err, &unknown) {
+		t.Fatalf("err = %v, want outcome unknown", err)
+	}
+	t.Logf("reason %q after %d attempts", unknown.Reason, unknown.Attempts)
+	time.Sleep(350 * time.Millisecond)
+	if n := h.ledger.count("o1"); n > 1 {
+		t.Fatalf("charged %d times", n)
+	}
+}
+
+type failingStore struct{ Store }
+
+func (failingStore) Acquire(context.Context, string, string, time.Duration) (Record, error) {
+	return Record{}, errors.New("db down")
+}
+
+func TestStoreDownFailsClosed(t *testing.T) {
+	ran := false
+	mw := Dedupe(failingStore{}, DedupeOptions{})
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
+	_, err := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		ran = true
+		return &mcp.CallToolResult{}, nil
+	})(context.Background(), "tools/call", req)
+	var we *jsonrpc.Error
+	if !errors.As(err, &we) || we.Code != CodeInProgress || ran {
+		t.Fatalf("err %v ran %v", err, ran)
+	}
+}
