@@ -63,9 +63,6 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 	l := &ledger{n: map[string]int{}}
 
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
-	if s.dedupe {
-		idempotency.Advertise(caps)
-	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
 	destructive := true
 	mcp.AddTool(srv, &mcp.Tool{Name: "charge", Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive}},
@@ -74,7 +71,7 @@ func run(s strategy, orders, workers int, rates faults.Rates, seed uint64) (resu
 			return nil, nil, nil
 		})
 	if s.dedupe {
-		srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{}))
+		srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{Scope: idempotency.SingleTenant}))
 	}
 
 	inj := faults.New(rates, seed)

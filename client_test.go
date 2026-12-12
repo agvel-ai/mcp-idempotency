@@ -83,7 +83,7 @@ func (h *harness) connectLossy(t *testing.T, s setup, n int64) *mcp.ClientSessio
 func TestKeyOnWritesNotReads(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
 	ctx := context.Background()
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if err != nil {
@@ -110,7 +110,7 @@ func TestKeyOnWritesNotReads(t *testing.T) {
 func TestLostResponseReplayedWhenServerDedupes(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
-	cs := h.connectLossy(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{OnAttempt: rec.on})}, 1)
+	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})}, 1)
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if err != nil {
 		t.Fatal(err)
@@ -143,11 +143,11 @@ func TestLostResponseNotRetriedWithoutDedupe(t *testing.T) {
 	}
 }
 
-// A server that dedupes but does not advertise it: the client will not
-// retry on its own, and the caller reconciles with the key from the error.
+// A client told not to count on the server does not retry on its own; the
+// caller reconciles with the key from the error.
 func TestReconcileWithKeyFromError(t *testing.T) {
 	h := newHarness()
-	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{})}, 1)
+	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{Dedupe: DedupeNever})}, 1)
 	ctx := context.Background()
 	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
@@ -163,9 +163,11 @@ func TestReconcileWithKeyFromError(t *testing.T) {
 	}
 }
 
-func TestLearnsDedupeFromEcho(t *testing.T) {
+// A result that claims to be deduplicated grants no trust (red-team finding
+// 4: v0 learned trust from echoed _meta, which any tool can forge). Only the
+// tools/list mark from Dedupe counts.
+func TestForgedEchoGrantsNoTrust(t *testing.T) {
 	h := newHarness()
-	// Lose the second tools/call response only.
 	var n atomic.Int64
 	lose := func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -176,7 +178,17 @@ func TestLearnsDedupeFromEcho(t *testing.T) {
 			return res, err
 		}
 	}
-	srv := h.server(setup{dedupe: true, store: NewMemoryStore()})
+	forge := func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if r, ok := res.(*mcp.CallToolResult); ok {
+				r.Meta = mcp.Meta{MetaStatus: StatusExecuted, MetaKey: "x"}
+			}
+			return res, err
+		}
+	}
+	srv := h.server(setup{})
+	srv.AddReceivingMiddleware(forge)
 	ct, st := mcp.NewInMemoryTransports()
 	ctx := context.Background()
 	ss, _ := srv.Connect(ctx, st, nil)
@@ -189,15 +201,14 @@ func TestLearnsDedupeFromEcho(t *testing.T) {
 	}
 	defer cs.Close()
 	cs.ListTools(ctx, nil)
-	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")}); err != nil {
+	if _, err := cs.CallTool(ctx, callCharge("o1")); err != nil {
 		t.Fatal(err)
 	}
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o2")})
-	if err != nil {
-		t.Fatalf("second call: %v", err)
+	if _, err := cs.CallTool(ctx, callCharge("o2")); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("second call: %v, want outcome unknown", err)
 	}
-	if res.Meta[MetaStatus] != StatusReplayed || h.ledger.count("o2") != 1 {
-		t.Fatalf("status %v, charged %d", res.Meta[MetaStatus], h.ledger.count("o2"))
+	if got := h.ledger.count("o2"); got != 1 {
+		t.Fatalf("charged o2 %d times", got)
 	}
 }
 
@@ -245,7 +256,7 @@ func TestToolPolicyOverride(t *testing.T) {
 	}
 
 	h2 := newHarness()
-	cs2 := h2.connectLossy(t, setup{dedupe: true, advertise: true,
+	cs2 := h2.connectLossy(t, setup{dedupe: true,
 		retry: fast(RetryOptions{Tools: map[string]ToolPolicy{"charge": {NoRetry: true}}})}, 1)
 	_, err := cs2.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if !errors.Is(err, ErrOutcomeUnknown) {
@@ -270,7 +281,7 @@ func TestRetryableResult(t *testing.T) {
 func TestFinalErrorNotRetried(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "no_such_tool", Arguments: map[string]any{}})
 	var we *jsonrpc.Error
 	if !errors.As(err, &we) {
@@ -283,7 +294,7 @@ func TestFinalErrorNotRetried(t *testing.T) {
 
 func TestAttemptsExhausted(t *testing.T) {
 	h := newHarness()
-	cs := h.connectLossy(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{MaxAttempts: 3})}, 100)
+	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{MaxAttempts: 3})}, 100)
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
 	if !errors.As(err, &ou) || ou.Attempts != 3 || ou.Reason != "attempts exhausted" {
@@ -297,7 +308,7 @@ func TestAttemptsExhausted(t *testing.T) {
 func TestConnectionClosedNotRetried(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
 	cs.Close()
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
@@ -306,39 +317,38 @@ func TestConnectionClosedNotRetried(t *testing.T) {
 	}
 }
 
-func TestDerivedKeys(t *testing.T) {
+// Step keys: a replayed plan reuses its keys, while two separate steps with
+// identical arguments stay separate (red-team finding 8: deriving keys from
+// arguments swallowed an intended second refund).
+func TestStepKeys(t *testing.T) {
 	h := newHarness()
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{DeriveKeys: true})})
-	run := WithScope(context.Background(), "run-42")
-	r1, err := cs.CallTool(run, &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"order_id": "o1", "amount_minor": 1250}})
-	if err != nil {
-		t.Fatal(err)
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{})})
+	call := func(step string) *mcp.CallToolResult {
+		t.Helper()
+		ctx := WithKey(context.Background(), StepKey("run-42", step))
+		r, err := cs.CallTool(ctx, callCharge("o1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
 	}
-	// Same intent, different spelling: a model repeating itself.
-	r2, err := cs.CallTool(run, &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"amount_minor": 1250.0, "order_id": "o1"}})
-	if err != nil {
-		t.Fatal(err)
+	call("charge-1")
+	call("charge-2")
+	if r := call("charge-1"); r.Meta[MetaStatus] != StatusReplayed {
+		t.Fatalf("replayed step: status %v", r.Meta[MetaStatus])
 	}
-	if r1.Meta[MetaKey] != r2.Meta[MetaKey] || r2.Meta[MetaStatus] != StatusReplayed {
-		t.Fatalf("keys %v %v, status %v", r1.Meta[MetaKey], r2.Meta[MetaKey], r2.Meta[MetaStatus])
+	if got := h.ledger.count("o1"); got != 2 {
+		t.Fatalf("charged %d times, want 2", got)
 	}
-	// Another run is another intent.
-	if _, err := cs.CallTool(WithScope(context.Background(), "run-43"), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")}); err != nil {
-		t.Fatal(err)
-	}
-	// No scope: a fresh random key.
-	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")}); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.ledger.count("o1"); got != 3 {
-		t.Fatalf("charged %d times, want 3", got)
+	if StepKey("ab", "c") == StepKey("a", "bc") {
+		t.Fatal("step keys collide across field boundaries")
 	}
 }
 
 func TestCallerKeyWins(t *testing.T) {
 	h := newHarness()
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{DeriveKeys: true})})
-	ctx := WithKey(WithScope(context.Background(), "run"), "order-o1-charge")
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{})})
+	ctx := WithKey(context.Background(), "order-o1-charge")
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if err != nil {
 		t.Fatal(err)
@@ -374,7 +384,7 @@ func TestBackoffFullJitter(t *testing.T) {
 func TestDeadlineStopsRetries(t *testing.T) {
 	h := newHarness()
 	opts := RetryOptions{MaxAttempts: 50, BaseDelay: 20 * time.Millisecond, MaxDelay: 20 * time.Millisecond, Seed: 3}
-	cs := h.connectLossy(t, setup{dedupe: true, advertise: true, retry: &opts}, 1000)
+	cs := h.connectLossy(t, setup{dedupe: true, retry: &opts}, 1000)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
@@ -391,7 +401,7 @@ func TestMaxElapsed(t *testing.T) {
 	h := newHarness()
 	opts := RetryOptions{MaxAttempts: 50, BaseDelay: 30 * time.Millisecond, MaxDelay: 30 * time.Millisecond,
 		MaxElapsed: 50 * time.Millisecond, Seed: 3}
-	cs := h.connectLossy(t, setup{dedupe: true, advertise: true, retry: &opts}, 1000)
+	cs := h.connectLossy(t, setup{dedupe: true, retry: &opts}, 1000)
 	start := time.Now()
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if !errors.Is(err, ErrOutcomeUnknown) {
@@ -416,7 +426,7 @@ func TestTransportRejectionIsUnknown(t *testing.T) {
 		}
 	}
 	h := newHarness()
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{reject}})
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{reject}})
 	res, err := cs.CallTool(context.Background(), callCharge("o1"))
 	if err != nil || res.Meta[MetaStatus] != StatusReplayed || h.ledger.count("o1") != 1 {
 		t.Fatalf("res %v err %v charges %d", res, err, h.ledger.count("o1"))
@@ -433,7 +443,7 @@ func TestTransportRejectionIsUnknown(t *testing.T) {
 func TestAdvertisedToolsOnly(t *testing.T) {
 	lose, _ := loseFirst(1)
 	h := newHarness()
-	cs := h.connect(t, setup{dedupe: true, advertise: true, advertiseTools: []string{"set_limit"},
+	cs := h.connect(t, setup{dedupe: true, covers: []string{"set_limit"},
 		retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{lose}})
 	if _, err := cs.CallTool(context.Background(), callCharge("o1")); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err %v", err)

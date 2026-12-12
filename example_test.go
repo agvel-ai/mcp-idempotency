@@ -23,9 +23,7 @@ func Example() {
 	ctx := context.Background()
 
 	// Server.
-	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
-	idempotency.Advertise(caps)
-	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
+	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, nil)
 	refunds := 0
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "refund",
@@ -37,7 +35,10 @@ func Example() {
 		refunds++
 		return nil, map[string]any{"refund_id": "re_1"}, nil
 	})
-	srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{}))
+	srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{
+		// Scope keys by tenant in a server with more than one caller.
+		Scope: idempotency.SingleTenant,
+	}))
 
 	// Client.
 	client := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil)
@@ -54,7 +55,7 @@ func Example() {
 		log.Fatal(err)
 	}
 	defer cs.Close()
-	cs.ListTools(ctx, nil) // lets Retry learn each tool's annotations
+	cs.ListTools(ctx, nil) // lets Retry learn which tools are writes and which are deduplicated
 
 	// The agent supplies the key, so a restarted run reuses it.
 	call := idempotency.WithKey(ctx, "refund-ch_123")
@@ -80,13 +81,14 @@ func Example() {
 	// refunds: 1
 }
 
-func ExampleDeriveKey() {
-	// The same run, tool and arguments give the same key, whatever the
-	// order of fields or how a number is written.
-	a, _ := idempotency.DeriveKey("run-42", "refund", map[string]any{"charge_id": "ch_1", "amount_minor": 500})
-	b, _ := idempotency.DeriveKey("run-42", "refund", map[string]any{"amount_minor": 5e2, "charge_id": "ch_1"})
-	fmt.Println(a == b, len(a))
-	// Output: true 37
+func ExampleStepKey() {
+	// Name steps by intent: a restarted run sends the same keys again, and
+	// two refunds of the same amount stay two refunds.
+	first := idempotency.StepKey("run-42", "refund-1")
+	again := idempotency.StepKey("run-42", "refund-1")
+	second := idempotency.StepKey("run-42", "refund-2")
+	fmt.Println(first == again, first == second)
+	// Output: true false
 }
 
 func ptr[T any](v T) *T { return &v }

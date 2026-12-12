@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/ashwingopalsamy/mcp-idempotency/internal/jcs"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // MetaKey is the _meta property that carries an idempotency key on a
@@ -23,6 +25,9 @@ const MetaStatus = "idempotency-status"
 const (
 	StatusExecuted = "executed"
 	StatusReplayed = "replayed"
+	// StatusUnrecorded: the call ran, but its result could not be stored,
+	// so a retry after the lease lapses may run it again.
+	StatusUnrecorded = "unrecorded"
 )
 
 // MaxKeyLen bounds the length of a key the server accepts.
@@ -32,7 +37,6 @@ type ctxKey int
 
 const (
 	keyCtx ctxKey = iota
-	scopeCtx
 	infoCtx
 )
 
@@ -48,28 +52,16 @@ func WithKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, keyCtx, key)
 }
 
-// WithScope returns a context whose tools/call keys are derived from scope,
-// the tool name and the canonical arguments, when [RetryOptions.DeriveKeys]
-// is set. A scope is usually a run or conversation id: within it, the same
-// intent always yields the same key, so a model that repeats a call after a
-// restart cannot act twice.
-func WithScope(ctx context.Context, scope string) context.Context {
-	return context.WithValue(ctx, scopeCtx, scope)
-}
-
-// DeriveKey returns the key for a call to tool with args in scope. args is
-// canonicalized with RFC 8785 first, so map order and number spelling
-// (100, 100.0, 1e2) do not change the key.
-func DeriveKey(scope, tool string, args any) (string, error) {
-	canon, err := canonicalArgs(args)
-	if err != nil {
-		return "", err
-	}
+// StepKey returns a stable key for one step of a run: the same run and step
+// always give the same key, so an agent that restarts and replays its plan
+// cannot act twice, while two steps that happen to send identical arguments
+// (two separate $5 refunds) keep separate keys. Name steps by intent, such
+// as "refund-1" and "refund-2", not by their arguments.
+func StepKey(run, step string) string {
 	h := sha256.New()
-	writeField(h, scope)
-	writeField(h, tool)
-	h.Write(canon)
-	return "mcpk_" + hex.EncodeToString(h.Sum(nil))[:32], nil
+	writeField(h, run)
+	writeField(h, step)
+	return "mcpk_" + hex.EncodeToString(h.Sum(nil))[:32]
 }
 
 // Fingerprint identifies a call's intent: the tool name and its canonical
@@ -84,6 +76,32 @@ func Fingerprint(tool string, args any) (string, error) {
 	writeField(h, tool)
 	h.Write(canon)
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// callFingerprint extends Fingerprint with the continuation state of an
+// input-required call, as "fingerprint/continuation", so a key cannot replay
+// the answer given to other input. A retry of the whole flow, which sends no
+// state, still matches; see fingerprintMatches.
+func callFingerprint(p *mcp.CallToolParamsRaw) (string, error) {
+	fp, err := Fingerprint(p.Name, p.Arguments)
+	if err != nil || (p.RequestState == "" && len(p.InputResponses) == 0) {
+		return fp, err
+	}
+	ir, err := canonicalArgs(p.InputResponses)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	writeField(h, p.RequestState)
+	h.Write(ir)
+	return fp + "/" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// fingerprintMatches reports whether an incoming call may use a key stored
+// with fingerprint stored: the same call, or the start of an input-required
+// flow whose continuation was stored.
+func fingerprintMatches(stored, incoming string) bool {
+	return stored == incoming || (!strings.Contains(incoming, "/") && strings.HasPrefix(stored, incoming+"/"))
 }
 
 func canonicalArgs(args any) ([]byte, error) {
@@ -140,6 +158,11 @@ type CallInfo struct {
 	// some or all of its work. A handler should check downstream state, or
 	// pass Key to a downstream API, before acting again.
 	TakenOver bool
+	// Fence grows with every acquisition of any key in the store. Send it
+	// with a write to a resource that keeps the highest fence it has seen
+	// per key and refuses lower ones: that stops a holder that stalled
+	// past its lease from writing after its successor did.
+	Fence uint64
 }
 
 // KeyFromContext returns the idempotency key of the call a tool handler is

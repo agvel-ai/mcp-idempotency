@@ -191,32 +191,54 @@ func TestTTLExpiry(t *testing.T) {
 	}
 }
 
+// A holder that died mid-call: it acquired the key and never finished. By
+// default the retry learns that the outcome is unknown and nothing runs
+// again (red-team finding 1: v0 ran it again silently).
 func TestTakeOverAfterLeaseLapses(t *testing.T) {
-	h := newHarness()
-	store := NewMemoryStore()
-	now := time.Unix(1_800_000_000, 0)
-	var mu sync.Mutex
-	store.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
-	cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{Lease: 10 * time.Second, InFlightWait: 10 * time.Millisecond}})
-	ctx := context.Background()
-	// A holder that died mid-call: it acquired the key and never finished.
-	fp, _ := Fingerprint("charge", chargeArgs("o1"))
-	if rec, _ := store.Acquire(ctx, "k1", fp, 10*time.Second); rec.State != Acquired {
-		t.Fatal("setup")
-	}
-	if _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); err == nil {
-		t.Fatal("want in-progress while the lease lives")
-	}
-	mu.Lock()
-	now = now.Add(11 * time.Second)
-	mu.Unlock()
-	res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
-	if err != nil || res.Meta[MetaStatus] != StatusExecuted {
-		t.Fatalf("res %v err %v", res, err)
-	}
-	v, _ := h.keysSeen.Load("k1")
-	if info := v.(CallInfo); !info.TakenOver {
-		t.Fatalf("handler info = %+v, want TakenOver", info)
+	for _, policy := range []TakeoverPolicy{TakeoverUnknown, TakeoverRerun} {
+		h := newHarness()
+		store := NewMemoryStore()
+		now := time.Unix(1_800_000_000, 0)
+		var mu sync.Mutex
+		store.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+		cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{Lease: 10 * time.Second,
+			InFlightWait: 10 * time.Millisecond, Takeover: policy}})
+		ctx := context.Background()
+		fp, _ := Fingerprint("charge", chargeArgs("o1"))
+		dead, _ := store.Acquire(ctx, "13:single-tenant|k1", fp, 10*time.Second)
+		if dead.State != Acquired {
+			t.Fatal("setup")
+		}
+		if _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); err == nil {
+			t.Fatal("want in-progress while the lease lives")
+		}
+		mu.Lock()
+		now = now.Add(11 * time.Second)
+		mu.Unlock()
+		res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
+		switch policy {
+		case TakeoverUnknown:
+			var we *jsonrpc.Error
+			if !errors.As(err, &we) || we.Code != CodeOutcomeUnknown || h.ledger.count("o1") != 0 {
+				t.Fatalf("unknown policy: err %v, charged %d", err, h.ledger.count("o1"))
+			}
+			// The verdict sticks for later retries.
+			if _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); !errors.As(err, &we) || we.Code != CodeOutcomeUnknown {
+				t.Fatalf("second retry: %v", err)
+			}
+		case TakeoverRerun:
+			if err != nil || res.Meta[MetaStatus] != StatusExecuted {
+				t.Fatalf("rerun policy: res %v err %v", res, err)
+			}
+			v, _ := h.keysSeen.Load("k1")
+			if info := v.(CallInfo); !info.TakenOver || info.Fence <= dead.Fence {
+				t.Fatalf("handler info = %+v, dead fence %d", info, dead.Fence)
+			}
+		}
+		// The dead holder can no longer write.
+		if err := store.Complete(ctx, "13:single-tenant|k1", dead.Token, []byte("{}"), time.Hour); !errors.Is(err, ErrNotHolder) {
+			t.Fatalf("stale holder completed: %v", err)
+		}
 	}
 }
 
@@ -288,7 +310,7 @@ func TestUnkeyedCallsPassThrough(t *testing.T) {
 
 func TestInputRequiredIsNotStored(t *testing.T) {
 	h := newHarness()
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: fast(RetryOptions{})})
+	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{})})
 	ctx := WithKey(context.Background(), "two-step-1")
 	for i, want := range []string{StatusExecuted, StatusReplayed} {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "two_step", Arguments: map[string]any{"account": "a"}})
@@ -307,7 +329,7 @@ func TestInputRequiredIsNotStored(t *testing.T) {
 // The SDK does not recover handler panics, so test the middleware directly.
 func TestPanicMarksOutcomeUnknown(t *testing.T) {
 	store := NewMemoryStore()
-	mw := Dedupe(store, DedupeOptions{})
+	mw := Dedupe(store, DedupeOptions{Scope: SingleTenant})
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
 	func() {
 		defer func() {
@@ -330,7 +352,7 @@ func TestPanicMarksOutcomeUnknown(t *testing.T) {
 
 // A plain (non JSON-RPC) error says nothing about whether the tool acted.
 func TestHandlerErrorMarksOutcomeUnknown(t *testing.T) {
-	mw := Dedupe(NewMemoryStore(), DedupeOptions{})
+	mw := Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant})
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
 	h := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) { return nil, errors.New("db timeout") })
 	h(context.Background(), "tools/call", req)
@@ -340,7 +362,7 @@ func TestHandlerErrorMarksOutcomeUnknown(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	// A JSON-RPC error means the call was rejected before it ran.
-	mw2 := Dedupe(NewMemoryStore(), DedupeOptions{})
+	mw2 := Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant})
 	calls := 0
 	h2 := mw2(func(context.Context, string, mcp.Request) (mcp.Result, error) {
 		calls++
@@ -374,7 +396,7 @@ func TestCancelledCallIsNotRunAgain(t *testing.T) {
 	h := newHarness()
 	h.slow = 300 * time.Millisecond
 	opts := RetryOptions{MaxAttempts: 5, AttemptTimeout: 40 * time.Millisecond, BaseDelay: time.Millisecond, Seed: 1}
-	cs := h.connect(t, setup{dedupe: true, advertise: true, retry: &opts})
+	cs := h.connect(t, setup{dedupe: true, retry: &opts})
 	_, err := cs.CallTool(context.Background(), callCharge("o1"))
 	var unknown *OutcomeUnknownError
 	if !errors.As(err, &unknown) {
@@ -395,14 +417,14 @@ func (failingStore) Acquire(context.Context, string, string, time.Duration) (Rec
 
 func TestStoreDownFailsClosed(t *testing.T) {
 	ran := false
-	mw := Dedupe(failingStore{}, DedupeOptions{})
+	mw := Dedupe(failingStore{}, DedupeOptions{Scope: SingleTenant})
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
 	_, err := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) {
 		ran = true
 		return &mcp.CallToolResult{}, nil
 	})(context.Background(), "tools/call", req)
 	var we *jsonrpc.Error
-	if !errors.As(err, &we) || we.Code != CodeInProgress || ran {
+	if !errors.As(err, &we) || we.Code != CodeNotStarted || ran {
 		t.Fatalf("err %v ran %v", err, ran)
 	}
 }

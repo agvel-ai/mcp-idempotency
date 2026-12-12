@@ -9,6 +9,11 @@ import (
 // JSON-RPC error codes the server middleware returns. They sit in the
 // implementation-defined server range (-32000 to -32099) of JSON-RPC 2.0.
 const (
+	// CodeNotStarted means the server did not start the call: its
+	// idempotency store was unavailable or full. Nothing ran, so the call
+	// may be retried with the same key. The error data holds
+	// {"retryAfterMs": n}.
+	CodeNotStarted = -32060
 	// CodeInProgress means another call with the same key is still running.
 	// The error data holds {"retryAfterMs": n}. Retrying with the same key
 	// is always safe.
@@ -22,6 +27,10 @@ const (
 	// effect. It is never retried: reconcile before calling again with a
 	// new key.
 	CodeOutcomeUnknown = -32063
+	// CodeResultNotKept means an earlier call with this key ran to the end,
+	// but its result was too large to keep for replay. It is never retried:
+	// the call took effect, and running it again would act twice.
+	CodeResultNotKept = -32065
 )
 
 // ErrOutcomeUnknown matches every [*OutcomeUnknownError] with errors.Is.

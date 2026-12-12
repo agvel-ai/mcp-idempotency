@@ -32,8 +32,10 @@ type ToolPolicy struct {
 type ServerDedupe int
 
 const (
-	// DedupeAuto trusts a server that advertises the capability set by
-	// [Advertise], or that has echoed a key status on an earlier result.
+	// DedupeAuto trusts a tool to be deduplicated when its tools/list entry
+	// says so in _meta, as [Dedupe] marks it. Nothing on a tool's results
+	// changes that, since a result is easy to forge and says nothing about
+	// the next call.
 	DedupeAuto ServerDedupe = iota
 	// DedupeAssumed treats every server as deduplicating.
 	DedupeAssumed
@@ -57,11 +59,6 @@ type RetryOptions struct {
 	// AttemptTimeout bounds one attempt. An attempt that times out has an
 	// unknown outcome. Zero means no bound beyond the context's.
 	AttemptTimeout time.Duration
-
-	// DeriveKeys derives keys from the scope set with [WithScope], the
-	// tool name and the canonical arguments, instead of drawing a random
-	// key per call. A call made without a scope still gets a random key.
-	DeriveKeys bool
 
 	// Tools overrides annotations per tool name.
 	Tools map[string]ToolPolicy
@@ -170,7 +167,7 @@ type retrier struct {
 type sessionState struct {
 	mu      sync.Mutex
 	tools   map[string]mcp.ToolAnnotations
-	deduped map[string]bool // tools whose results have echoed a key status
+	deduped map[string]bool // tools marked as deduplicated in tools/list
 }
 
 func (r *retrier) session(s mcp.Session) *sessionState {
@@ -203,6 +200,9 @@ func (s *sessionState) learnTools(tools []*mcp.Tool) {
 			a = *t.Annotations
 		}
 		s.tools[t.Name] = a
+		m, _ := t.Meta[CapabilityKey].(map[string]any)
+		on, _ := m["dedupe"].(bool)
+		s.deduped[t.Name] = on
 	}
 }
 
@@ -231,35 +231,8 @@ func (r *retrier) serverDedupes(s mcp.Session, st *sessionState, tool string) bo
 		return false
 	}
 	st.mu.Lock()
-	learned := st.deduped[tool]
-	st.mu.Unlock()
-	if learned {
-		return true
-	}
-	cs, ok := s.(*mcp.ClientSession)
-	if !ok {
-		return false
-	}
-	ir := cs.InitializeResult()
-	if ir == nil || ir.Capabilities == nil {
-		return false
-	}
-	v, ok := ir.Capabilities.Experimental[CapabilityKey]
-	if !ok {
-		return false
-	}
-	// With a tools list, only the listed tools are deduplicated.
-	m, _ := v.(map[string]any)
-	list, hasList := m["tools"].([]any)
-	if !hasList {
-		return true
-	}
-	for _, t := range list {
-		if t == tool {
-			return true
-		}
-	}
-	return false
+	defer st.mu.Unlock()
+	return st.deduped[tool]
 }
 
 func (r *retrier) keyFor(ctx context.Context, p *mcp.CallToolParams) (string, error) {
@@ -268,11 +241,6 @@ func (r *retrier) keyFor(ctx context.Context, p *mcp.CallToolParams) (string, er
 	}
 	if k, ok := ctx.Value(keyCtx).(string); ok && k != "" {
 		return k, nil
-	}
-	if r.opts.DeriveKeys {
-		if scope, ok := ctx.Value(scopeCtx).(string); ok {
-			return DeriveKey(scope, p.Name, p.Arguments)
-		}
 	}
 	return randomKey(), nil
 }
@@ -288,9 +256,10 @@ const (
 	clsRetryableCode
 	clsInProgress
 	clsServerUnknown
+	clsNotStarted
 )
 
-var classNames = [...]string{"ok", "error", "unknown", "retryable-result", "retryable-code", "in-progress", "server-unknown"}
+var classNames = [...]string{"ok", "error", "unknown", "retryable-result", "retryable-code", "in-progress", "server-unknown", "not-started"}
 
 // Codes the SDK's own transport puts on failures where the server may still
 // have received the request: a connection closing and a transport rejection
@@ -314,6 +283,8 @@ func (r *retrier) classify(res mcp.Result, err error) (class, time.Duration) {
 			return clsInProgress, retryAfter(we)
 		case CodeOutcomeUnknown:
 			return clsServerUnknown, 0
+		case CodeNotStarted:
+			return clsNotStarted, retryAfter(we)
 		case codeConnClosing, codeRejected:
 			return clsUnknown, 0
 		}
@@ -367,15 +338,6 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 		cancel()
 
 		cls, hint := r.classify(res, err)
-		if cls == clsOK {
-			if ctr, ok := res.(*mcp.CallToolResult); ok && key != "" {
-				if _, echoed := ctr.Meta[MetaStatus]; echoed {
-					st.mu.Lock()
-					st.deduped[p.Name] = true
-					st.mu.Unlock()
-				}
-			}
-		}
 		// Unknown outcome is safe to retry only if running the call twice
 		// cannot do the work twice.
 		safe := tr.idempotent || (key != "" && r.serverDedupes(sess, st, p.Name))
@@ -386,6 +348,8 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 			reason = "interrupted on the server"
 		case clsInProgress:
 			retry = key != "" // the same key cannot run twice
+		case clsNotStarted:
+			retry = !tr.noRetry // the server says nothing ran
 		case clsRetryableResult:
 			retry = !tr.noRetry
 		case clsRetryableCode, clsUnknown:

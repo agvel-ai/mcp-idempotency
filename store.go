@@ -1,6 +1,7 @@
 package idempotency
 
 import (
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,7 +19,7 @@ const (
 	Acquired State = iota + 1
 	// InFlight: another caller holds the key under a live lease.
 	InFlight
-	// Done: a result is stored for the key.
+	// Done: the call finished; Record.Result holds what to replay.
 	Done
 )
 
@@ -31,72 +32,95 @@ func (s State) String() string {
 	case Done:
 		return "done"
 	}
-	return "unknown"
+	return "invalid"
 }
 
 // Record is what [Store.Acquire] reports about a key.
 type Record struct {
 	State State
-	// Fingerprint is the fingerprint stored with the key. For Acquired it
-	// is the caller's own.
+	// Fingerprint is the fingerprint stored with the key, which the
+	// server compares with the incoming call's.
 	Fingerprint string
-	// Result is the stored result, set when State is Done.
+	// Result is the stored result, for Done.
 	Result []byte
-	// Token identifies the holder; pass it to Extend, Complete and Release.
-	// Set when State is Acquired.
+	// Token identifies this holder, for Acquired. Extend, Complete and
+	// Release take it.
 	Token string
-	// TakenOver is set with Acquired when the key was held by an earlier
-	// holder whose lease ran out without a result.
+	// Fence, for Acquired, grows with every acquisition made through the
+	// store. A holder passes it to the resource it writes to, which
+	// rejects a write carrying a fence lower than one it has already
+	// seen for the same key. That is what stops a paused holder whose
+	// lease lapsed from acting after its successor did.
+	Fence uint64
+	// TakenOver, for Acquired, reports that the key was held by a caller
+	// whose lease lapsed before it finished. That caller may have acted.
 	TakenOver bool
 }
 
-// ErrNotHolder is returned by Extend, Complete and Release when token no
-// longer holds the key, because its lease ran out and another caller took
-// the key over.
-var ErrNotHolder = errors.New("idempotency: lease lost to another holder")
+// ErrNotHolder is returned by Extend, Complete and Release when the token no
+// longer holds the key: another caller took it over, or it was completed or
+// released already.
+var ErrNotHolder = errors.New("idempotency: not the holder of this key")
 
-// Store keeps idempotency records. Implementations must make Acquire atomic
-// per key: of two concurrent callers, exactly one sees Acquired.
+// ErrStoreFull is returned by Acquire when a store cannot take another key.
+// Nothing ran, so the call is safe to retry later.
+var ErrStoreFull = errors.New("idempotency: store is full")
+
+// Store keeps one record per key. Implementations must be linearizable per
+// key, and every replica of a server must share one store: a retry that
+// lands on a replica with a different store runs the call again. The
+// storetest package checks an implementation against these rules.
 //
-// A record moves from held (under a lease) to done (under a TTL). A held
-// record whose lease has passed counts as free, and the next Acquire takes it
-// over. A done record whose TTL has passed counts as absent.
+// A lease is how long a holder may go without renewing before another
+// caller may take the key over. A holder keeps the key past its lease until
+// someone takes it over: Extend and Complete succeed for the current token.
 type Store interface {
-	// Acquire claims key for a call with fingerprint, or reports who has it.
+	// Acquire returns Acquired with a new token and fence if the key is
+	// free, or if its holder's lease lapsed and fingerprint matches
+	// (TakenOver). It returns InFlight while a lease is live and Done once
+	// a result is stored. It stores fingerprint only when the key is new.
 	Acquire(ctx context.Context, key, fingerprint string, lease time.Duration) (Record, error)
-	// Extend renews the lease held by token.
+	// Extend renews the holder's lease.
 	Extend(ctx context.Context, key, token string, lease time.Duration) error
-	// Complete stores result for key and releases the lease held by token.
+	// Complete stores result for replay for ttl and ends the hold.
 	Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error
-	// Release frees key without a result, so the next call runs again.
+	// Release ends the hold and forgets the key, so the next call runs.
 	Release(ctx context.Context, key, token string) error
 }
 
-// Waiter is an optional interface for stores that can signal when a key
-// stops being in flight. Without it, [Dedupe] polls.
+// Waiter is an optional [Store] extension that lets duplicates wake as soon
+// as the holder finishes, instead of polling.
 type Waiter interface {
-	// Wait returns a channel that is closed once key is no longer in
-	// flight, or nil if it is not in flight now.
+	// Wait returns a channel closed when the current hold on key ends, or
+	// nil if no one holds it.
 	Wait(key string) <-chan struct{}
 }
 
-// MemoryStore is an in-process [Store] and [Waiter]. It is right for a
-// single server process; for several replicas, implement Store on a shared
-// database with a conditional write.
+// MemoryStore is a [Store] in process memory, for a single server process.
 type MemoryStore struct {
+	// MaxEntries bounds the number of keys kept, live or done. Acquire
+	// returns [ErrStoreFull] past it. Zero means 1,000,000.
+	MaxEntries int
+	// LapsedRetention is how long a key whose holder vanished is kept
+	// after its lease lapsed, so a late retry still learns that the
+	// outcome is unknown instead of running again. Zero means 24 hours.
+	LapsedRetention time.Duration
+
 	mu      sync.Mutex
 	records map[string]*memRecord
+	exp     expiryHeap
 	now     func() time.Time
-	sweepAt time.Time
+	fence   uint64
 }
 
 type memRecord struct {
 	fingerprint string
-	token       string // "" once done
-	until       time.Time
+	token       string
+	fence       uint64
+	until       time.Time // lease end while held, replay end once done
 	result      []byte
 	done        bool
-	waitc       chan struct{} // closed when the hold ends
+	waitc       chan struct{}
 }
 
 // NewMemoryStore returns an empty MemoryStore.
@@ -111,7 +135,7 @@ func (s *MemoryStore) SetClock(now func() time.Time) {
 	s.mu.Unlock()
 }
 
-// Len returns the number of records, live or expired but not yet swept.
+// Len returns the number of keys kept, live or done.
 func (s *MemoryStore) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -126,38 +150,84 @@ func newToken() string {
 	return hex.EncodeToString(b[:])
 }
 
+// forgetAt is when a record may be dropped.
+func (s *MemoryStore) forgetAt(r *memRecord) time.Time {
+	if r.done {
+		return r.until
+	}
+	ret := s.LapsedRetention
+	if ret <= 0 {
+		ret = 24 * time.Hour
+	}
+	return r.until.Add(ret)
+}
+
+// expireLocked drops records whose time is up. Each record has exactly one
+// heap entry; one that was extended is pushed back with its new time, so the
+// work is proportional to what expires.
+func (s *MemoryStore) expireLocked(now time.Time) {
+	for len(s.exp) > 0 && !now.Before(s.exp[0].at) {
+		e := heap.Pop(&s.exp).(expiry)
+		if s.records[e.key] != e.rec {
+			continue // replaced or released
+		}
+		if at := s.forgetAt(e.rec); now.Before(at) {
+			heap.Push(&s.exp, expiry{at: at, key: e.key, rec: e.rec})
+			continue
+		}
+		if !e.rec.done {
+			close(e.rec.waitc)
+		}
+		delete(s.records, e.key)
+	}
+}
+
 // Acquire implements [Store].
 func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease time.Duration) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	s.sweepLocked(now)
+	s.expireLocked(now)
 	r := s.records[key]
-	takenOver := false
-	if r != nil && now.Before(r.until) {
-		if r.done {
-			return Record{State: Done, Fingerprint: r.fingerprint, Result: r.result}, nil
-		}
+	if r != nil && r.done && !now.Before(r.until) {
+		delete(s.records, key) // past its replay window
+		r = nil
+	}
+	if r != nil && r.done {
+		return Record{State: Done, Fingerprint: r.fingerprint, Result: r.result}, nil
+	}
+	if r != nil && (now.Before(r.until) || r.fingerprint != fingerprint) {
+		// Live, or lapsed but for another call: only a retry of the same
+		// call may take a lapsed key over.
 		return Record{State: InFlight, Fingerprint: r.fingerprint}, nil
 	}
-	if r != nil && !r.done {
-		takenOver = true
-		// Wake waiters of the dead holder; they will find the new one.
-		close(r.waitc)
+	if r == nil {
+		max := s.MaxEntries
+		if max <= 0 {
+			max = 1_000_000
+		}
+		if len(s.records) >= max {
+			return Record{}, ErrStoreFull
+		}
+	} else {
+		close(r.waitc) // wake the old holder's waiters
 	}
-	tok := newToken()
-	s.records[key] = &memRecord{
+	s.fence++
+	nr := &memRecord{
 		fingerprint: fingerprint,
-		token:       tok,
+		token:       newToken(),
+		fence:       s.fence,
 		until:       now.Add(lease),
 		waitc:       make(chan struct{}),
 	}
-	return Record{State: Acquired, Fingerprint: fingerprint, Token: tok, TakenOver: takenOver}, nil
+	s.records[key] = nr
+	heap.Push(&s.exp, expiry{at: s.forgetAt(nr), key: key, rec: nr})
+	return Record{State: Acquired, Fingerprint: fingerprint, Token: nr.token, Fence: nr.fence, TakenOver: r != nil}, nil
 }
 
 func (s *MemoryStore) held(key, token string) (*memRecord, error) {
 	r := s.records[key]
-	if r == nil || r.done || r.token != token || !s.now().Before(r.until) {
+	if r == nil || r.done || r.token != token {
 		return nil, ErrNotHolder
 	}
 	return r, nil
@@ -188,6 +258,9 @@ func (s *MemoryStore) Complete(_ context.Context, key, token string, result []by
 	r.result = append([]byte(nil), result...)
 	r.until = s.now().Add(ttl)
 	close(r.waitc)
+	// The heap entry still carries the older lapse time; push the
+	// replay deadline if it comes first.
+	heap.Push(&s.exp, expiry{at: r.until, key: key, rec: r})
 	return nil
 }
 
@@ -215,16 +288,21 @@ func (s *MemoryStore) Wait(key string) <-chan struct{} {
 	return r.waitc
 }
 
-// sweepLocked drops expired done records, at most once a second, so the map
-// does not grow without bound.
-func (s *MemoryStore) sweepLocked(now time.Time) {
-	if now.Before(s.sweepAt) {
-		return
-	}
-	s.sweepAt = now.Add(time.Second)
-	for k, r := range s.records {
-		if r.done && !now.Before(r.until) {
-			delete(s.records, k)
-		}
-	}
+type expiry struct {
+	at  time.Time
+	key string
+	rec *memRecord
+}
+
+type expiryHeap []expiry
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].at.Before(h[j].at) }
+func (h expiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *expiryHeap) Push(x any)        { *h = append(*h, x.(expiry)) }
+func (h *expiryHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }

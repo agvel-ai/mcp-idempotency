@@ -22,7 +22,7 @@ func BenchmarkCall(b *testing.B) {
 		{"read/plain", setup{}, "get_balance", false},
 		{"read/retry", setup{retry: &RetryOptions{}}, "get_balance", false},
 		{"write/plain", setup{}, "charge", true},
-		{"write/retry+dedupe", setup{dedupe: true, advertise: true, retry: &RetryOptions{}}, "charge", true},
+		{"write/retry+dedupe", setup{dedupe: true, retry: &RetryOptions{}}, "charge", true},
 	}
 	for _, c := range cases {
 		b.Run(c.name, func(b *testing.B) {
@@ -70,14 +70,6 @@ func BenchmarkFingerprint(b *testing.B) {
 				}
 			}
 		})
-	}
-}
-
-func BenchmarkDeriveKey(b *testing.B) {
-	args := chargeArgs("o1")
-	b.ReportAllocs()
-	for b.Loop() {
-		DeriveKey("run-42", "charge", args)
 	}
 }
 

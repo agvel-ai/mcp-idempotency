@@ -3,6 +3,7 @@ package idempotency
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,22 +88,18 @@ type harness struct {
 }
 
 type setup struct {
-	dedupe         bool             // install Dedupe on the server
-	advertise      bool             // advertise the capability
-	advertiseTools []string         // tools named when advertising
-	clientMW       []mcp.Middleware // innermost client middleware, after faults
-	store          Store
-	dopts          DedupeOptions
-	retry          *RetryOptions // nil: no Retry middleware
-	faults         *faults.Injector
-	noList         bool // skip tools/list after connect
+	dedupe   bool             // install Dedupe on the server
+	covers   []string         // tools Dedupe covers; nil: all
+	clientMW []mcp.Middleware // innermost client middleware, after faults
+	store    Store
+	dopts    DedupeOptions
+	retry    *RetryOptions // nil: no Retry middleware
+	faults   *faults.Injector
+	noList   bool // skip tools/list after connect
 }
 
 func (h *harness) server(s setup) *mcp.Server {
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
-	if s.advertise {
-		Advertise(caps, s.advertiseTools...)
-	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "payments", Version: "test"}, &mcp.ServerOptions{Capabilities: caps})
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -168,6 +165,12 @@ func (h *harness) server(s setup) *mcp.Server {
 
 	if s.dedupe {
 		opts := s.dopts
+		if opts.Scope == nil {
+			opts.Scope = SingleTenant
+		}
+		if s.covers != nil {
+			opts.Covers = func(tool string) bool { return slices.Contains(s.covers, tool) }
+		}
 		if h.dedupeEvent != nil {
 			opts.OnEvent = h.dedupeEvent
 		}

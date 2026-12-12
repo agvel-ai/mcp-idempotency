@@ -51,7 +51,7 @@ func TestExactlyOnceUnderFaults(t *testing.T) {
 	h := newHarness()
 	inj := faults.New(lossy, 7)
 	failed, _ := runOrders(t, h, setup{
-		dedupe: true, advertise: true, faults: inj,
+		dedupe: true, faults: inj,
 		retry: fast(RetryOptions{MaxAttempts: 12}),
 	}, n, 16)
 	c := inj.Counts()
