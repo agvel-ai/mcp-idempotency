@@ -1,0 +1,240 @@
+// Package storetest checks an [idempotency.Store] implementation against the
+// rules the middleware relies on. Call [Run] from a test in your package:
+//
+//	func TestMyStore(t *testing.T) {
+//		storetest.Run(t, func(t *testing.T) idempotency.Store { return newTestStore(t) })
+//	}
+//
+// The checks use real time with leases of tens of milliseconds, so a store
+// whose clock lags the test's by more than that will fail them.
+package storetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ashwingopalsamy/mcp-idempotency"
+)
+
+const (
+	lease = 60 * time.Millisecond
+	ttl   = time.Hour
+)
+
+// Run runs every check, each on a fresh store from newStore.
+func Run(t *testing.T, newStore func(t *testing.T) idempotency.Store) {
+	checks := []struct {
+		name string
+		fn   func(*testing.T, idempotency.Store)
+	}{
+		{"AcquireNewKey", acquireNew},
+		{"DuplicateWhileHeld", duplicateWhileHeld},
+		{"CompleteThenReplay", completeThenReplay},
+		{"ReleaseFreesKey", releaseFreesKey},
+		{"TakeoverAfterLapse", takeoverAfterLapse},
+		{"NoTakeoverForOtherCall", noTakeoverForOtherCall},
+		{"HolderKeepsKeyPastLease", holderKeepsKeyPastLease},
+		{"WrongTokenRefused", wrongTokenRefused},
+		{"FencesGrow", fencesGrow},
+		{"OneWinnerUnderContention", oneWinner},
+		{"ResultExpiresAfterTTL", resultExpires},
+		{"StoredResultIsACopy", storedResultIsACopy},
+	}
+	for _, c := range checks {
+		t.Run(c.name, func(t *testing.T) { c.fn(t, newStore(t)) })
+	}
+}
+
+var ctx = context.Background()
+
+func mustAcquire(t *testing.T, s idempotency.Store, key, fp string) idempotency.Record {
+	t.Helper()
+	r, err := s.Acquire(ctx, key, fp, lease)
+	if err != nil {
+		t.Fatalf("Acquire(%q): %v", key, err)
+	}
+	if r.State != idempotency.Acquired {
+		t.Fatalf("Acquire(%q) = %v, want acquired", key, r.State)
+	}
+	if r.Token == "" {
+		t.Fatal("Acquire returned an empty token")
+	}
+	return r
+}
+
+func expect(t *testing.T, s idempotency.Store, key, fp string, want idempotency.State) idempotency.Record {
+	t.Helper()
+	r, err := s.Acquire(ctx, key, fp, lease)
+	if err != nil {
+		t.Fatalf("Acquire(%q): %v", key, err)
+	}
+	if r.State != want {
+		t.Fatalf("Acquire(%q) = %v, want %v", key, r.State, want)
+	}
+	return r
+}
+
+func acquireNew(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	if r.Fingerprint != "fp" || r.TakenOver || r.Fence == 0 {
+		t.Fatalf("record %+v", r)
+	}
+}
+
+func duplicateWhileHeld(t *testing.T, s idempotency.Store) {
+	mustAcquire(t, s, "k", "fp")
+	if r := expect(t, s, "k", "fp", idempotency.InFlight); r.Fingerprint != "fp" {
+		t.Fatalf("fingerprint %q", r.Fingerprint)
+	}
+	// Another call under the same key learns the stored fingerprint, so the
+	// middleware can report a conflict.
+	if r := expect(t, s, "k", "other", idempotency.InFlight); r.Fingerprint != "fp" {
+		t.Fatalf("fingerprint %q, want the stored one", r.Fingerprint)
+	}
+}
+
+func completeThenReplay(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{"ok":1}`), ttl); err != nil {
+		t.Fatal(err)
+	}
+	d := expect(t, s, "k", "fp", idempotency.Done)
+	if string(d.Result) != `{"ok":1}` || d.Fingerprint != "fp" {
+		t.Fatalf("record %+v", d)
+	}
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{}`), ttl); !errors.Is(err, idempotency.ErrNotHolder) {
+		t.Fatalf("second Complete: %v, want ErrNotHolder", err)
+	}
+}
+
+func releaseFreesKey(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	if err := s.Release(ctx, "k", r.Token); err != nil {
+		t.Fatal(err)
+	}
+	if n := mustAcquire(t, s, "k", "fp"); n.TakenOver {
+		t.Fatal("a released key reported a takeover")
+	}
+}
+
+func takeoverAfterLapse(t *testing.T, s idempotency.Store) {
+	old := mustAcquire(t, s, "k", "fp")
+	time.Sleep(2 * lease)
+	n := mustAcquire(t, s, "k", "fp")
+	if !n.TakenOver || n.Fence <= old.Fence || n.Token == old.Token {
+		t.Fatalf("takeover %+v after %+v", n, old)
+	}
+	for name, err := range map[string]error{
+		"Extend":   s.Extend(ctx, "k", old.Token, lease),
+		"Complete": s.Complete(ctx, "k", old.Token, []byte(`{}`), ttl),
+		"Release":  s.Release(ctx, "k", old.Token),
+	} {
+		if !errors.Is(err, idempotency.ErrNotHolder) {
+			t.Errorf("stale %s: %v, want ErrNotHolder", name, err)
+		}
+	}
+	if err := s.Complete(ctx, "k", n.Token, []byte(`{}`), ttl); err != nil {
+		t.Fatalf("new holder Complete: %v", err)
+	}
+}
+
+func noTakeoverForOtherCall(t *testing.T, s idempotency.Store) {
+	mustAcquire(t, s, "k", "fp")
+	time.Sleep(2 * lease)
+	// A different call reusing the key must not inherit a lapsed hold.
+	if r := expect(t, s, "k", "other", idempotency.InFlight); r.Fingerprint != "fp" {
+		t.Fatalf("fingerprint %q", r.Fingerprint)
+	}
+}
+
+func holderKeepsKeyPastLease(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	time.Sleep(2 * lease)
+	// Nobody took it over, so the holder may still renew and finish.
+	if err := s.Extend(ctx, "k", r.Token, lease); err != nil {
+		t.Fatalf("Extend past lease: %v", err)
+	}
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{}`), ttl); err != nil {
+		t.Fatalf("Complete past lease: %v", err)
+	}
+	expect(t, s, "k", "fp", idempotency.Done)
+}
+
+func wrongTokenRefused(t *testing.T, s idempotency.Store) {
+	mustAcquire(t, s, "k", "fp")
+	for name, err := range map[string]error{
+		"Extend":   s.Extend(ctx, "k", "forged", lease),
+		"Complete": s.Complete(ctx, "k", "forged", []byte(`{}`), ttl),
+		"Release":  s.Release(ctx, "k", "forged"),
+		"Unknown":  s.Complete(ctx, "missing", "forged", []byte(`{}`), ttl),
+	} {
+		if !errors.Is(err, idempotency.ErrNotHolder) {
+			t.Errorf("%s with a wrong token: %v, want ErrNotHolder", name, err)
+		}
+	}
+}
+
+func fencesGrow(t *testing.T, s idempotency.Store) {
+	var last uint64
+	for i := range 20 {
+		r := mustAcquire(t, s, fmt.Sprintf("k%d", i), "fp")
+		if r.Fence <= last {
+			t.Fatalf("fence %d after %d", r.Fence, last)
+		}
+		last = r.Fence
+	}
+}
+
+func oneWinner(t *testing.T, s idempotency.Store) {
+	const n = 64
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := 0
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, err := s.Acquire(ctx, "k", "fp", time.Minute)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if r.State == idempotency.Acquired {
+				mu.Lock()
+				won++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if won != 1 {
+		t.Fatalf("%d of %d concurrent callers acquired one key", won, n)
+	}
+}
+
+func resultExpires(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{}`), lease); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * lease)
+	if n := mustAcquire(t, s, "k", "fp"); n.TakenOver {
+		t.Fatal("an expired result reported a takeover")
+	}
+}
+
+func storedResultIsACopy(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	buf := []byte(`{"a":1}`)
+	if err := s.Complete(ctx, "k", r.Token, buf, ttl); err != nil {
+		t.Fatal(err)
+	}
+	buf[2] = 'X'
+	if d := expect(t, s, "k", "fp", idempotency.Done); string(d.Result) != `{"a":1}` {
+		t.Fatalf("stored result changed with the caller's buffer: %s", d.Result)
+	}
+}

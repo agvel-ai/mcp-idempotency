@@ -153,10 +153,23 @@ func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
-			case "initialize":
+			case "initialize", "server/discover":
+				// Older clients learn capabilities from initialize, newer
+				// ones from server/discover.
 				res, err := next(ctx, method, req)
-				if ir, ok := res.(*mcp.InitializeResult); ok && err == nil {
-					return advertise(ir, opts.TTL), nil
+				switch r := res.(type) {
+				case *mcp.InitializeResult:
+					if err == nil {
+						c := *r
+						c.Capabilities = advertise(r.Capabilities, opts.TTL)
+						return &c, nil
+					}
+				case *mcp.DiscoverResult:
+					if err == nil {
+						c := *r
+						c.Capabilities = advertise(r.Capabilities, opts.TTL)
+						return &c, nil
+					}
 				}
 				return res, err
 			case "tools/list":
@@ -204,24 +217,21 @@ func invalidParams(format string, args ...any) error {
 	return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf(format, args...)}
 }
 
-// advertise returns a copy of ir whose capabilities announce Dedupe. The
-// SDK may share ir's capabilities between sessions, so nothing is changed
-// in place.
-func advertise(ir *mcp.InitializeResult, ttl time.Duration) *mcp.InitializeResult {
-	out := *ir
-	caps := mcp.ServerCapabilities{}
-	if ir.Capabilities != nil {
-		caps = *ir.Capabilities
+// advertise returns a copy of caps that announces Dedupe. The SDK may share
+// caps between sessions, so nothing is changed in place.
+func advertise(caps *mcp.ServerCapabilities, ttl time.Duration) *mcp.ServerCapabilities {
+	out := mcp.ServerCapabilities{}
+	if caps != nil {
+		out = *caps
 	}
-	caps.Experimental = maps.Clone(caps.Experimental)
-	if caps.Experimental == nil {
-		caps.Experimental = map[string]any{}
+	out.Experimental = maps.Clone(out.Experimental)
+	if out.Experimental == nil {
+		out.Experimental = map[string]any{}
 	}
-	caps.Experimental[CapabilityKey] = map[string]any{
+	out.Experimental[CapabilityKey] = map[string]any{
 		"metaKey":    MetaKey,
 		"ttlSeconds": int64(ttl / time.Second),
 	}
-	out.Capabilities = &caps
 	return &out
 }
 

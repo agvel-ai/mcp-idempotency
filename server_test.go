@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -426,5 +427,70 @@ func TestStoreDownFailsClosed(t *testing.T) {
 	var we *jsonrpc.Error
 	if !errors.As(err, &we) || we.Code != CodeNotStarted || ran {
 		t.Fatalf("err %v ran %v", err, ran)
+	}
+}
+
+type stolenStore struct{ *MemoryStore }
+
+func (stolenStore) Extend(context.Context, string, string, time.Duration) error { return ErrNotHolder }
+
+// When another call takes the key, the running handler is told to stop and
+// its caller is told the outcome is unknown, not "executed".
+func TestLeaseLossCancelsHandler(t *testing.T) {
+	mw := Dedupe(stolenStore{NewMemoryStore()}, DedupeOptions{Scope: SingleTenant, Lease: 15 * time.Millisecond})
+	var cause error
+	h := mw(func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
+		select {
+		case <-ctx.Done():
+			cause = context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+		return &mcp.CallToolResult{}, nil
+	})
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
+	_, err := h(context.Background(), "tools/call", req)
+	var we *jsonrpc.Error
+	if !errors.Is(cause, ErrLeaseLost) || !errors.As(err, &we) || we.Code != CodeOutcomeUnknown {
+		t.Fatalf("cause %v, err %v", cause, err)
+	}
+}
+
+// Initialize and tools/list carry what clients need to trust the server,
+// without changing the server's own options.
+func TestAdvertisesCoveredTools(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true, covers: []string{"charge"}})
+	exp := cs.InitializeResult().Capabilities.Experimental[CapabilityKey].(map[string]any)
+	if exp["metaKey"] != MetaKey {
+		t.Fatalf("capability %v", exp)
+	}
+	lt, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range lt.Tools {
+		_, marked := tool.Meta[CapabilityKey]
+		if marked != (tool.Name == "charge") {
+			t.Errorf("tool %s marked %v", tool.Name, marked)
+		}
+	}
+}
+
+// A result too large to keep is returned once; a retry learns that it ran.
+func TestOversizedResultNotKept(t *testing.T) {
+	mw := Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant, MaxResultBytes: 64})
+	runs := 0
+	h := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		runs++
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strings.Repeat("x", 200)}}}, nil
+	})
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
+	if res, err := h(context.Background(), "tools/call", req); err != nil || res.(*mcp.CallToolResult).Meta[MetaStatus] != StatusExecuted {
+		t.Fatalf("first: %v %v", res, err)
+	}
+	_, err := h(context.Background(), "tools/call", req)
+	var we *jsonrpc.Error
+	if !errors.As(err, &we) || we.Code != CodeResultNotKept || runs != 1 {
+		t.Fatalf("retry: %v, runs %d", err, runs)
 	}
 }
