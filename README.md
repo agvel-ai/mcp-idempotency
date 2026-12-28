@@ -18,8 +18,8 @@
 An agent that calls `refund` and loses the response has two bad options: retry
 and maybe refund twice, or give up and report a failure for a refund that
 happened. mcp-idempotency removes the dilemma. Every write carries a key, a
-finished call is never run again, and when nobody can know whether a call
-acted, the caller is told exactly that, with the key to reconcile.
+call whose result is stored is not run again, and when nobody can know whether a
+call acted, the caller is told exactly that, with the key to reconcile.
 
 **1,000 orders × 5 seeds, with dropped requests and lost responses:** blind
 retry charged 1,230 duplicates; mcp-idempotency charged none, and every order
