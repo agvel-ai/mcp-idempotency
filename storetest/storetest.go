@@ -70,6 +70,16 @@ func mustAcquire(t *testing.T, s idempotency.Store, key, fp string) idempotency.
 	return r
 }
 
+// hold acquires "k" for longer than any check takes, however slow the machine.
+func hold(t *testing.T, s idempotency.Store) idempotency.Record {
+	t.Helper()
+	r, err := s.Acquire(t.Context(), "k", "fp", time.Hour, ttl)
+	if err != nil || r.State != idempotency.Acquired {
+		t.Fatalf("Acquire: %+v, %v", r, err)
+	}
+	return r
+}
+
 func expect(t *testing.T, s idempotency.Store, key, fp string, want idempotency.State) idempotency.Record {
 	t.Helper()
 	r, err := s.Acquire(t.Context(), key, fp, lease, time.Hour)
@@ -90,7 +100,7 @@ func acquireNew(t *testing.T, s idempotency.Store) {
 }
 
 func duplicateWhileHeld(t *testing.T, s idempotency.Store) {
-	mustAcquire(t, s, "k", "fp")
+	hold(t, s)
 	if r := expect(t, s, "k", "fp", idempotency.InFlight); r.Fingerprint != "fp" {
 		t.Fatalf("fingerprint %q", r.Fingerprint)
 	}
@@ -302,11 +312,13 @@ func endedLease(t *testing.T, s idempotency.Store) {
 
 func lookup(t *testing.T, s idempotency.Store) {
 	state(t, s, "k", idempotency.Free)
-	r := mustAcquire(t, s, "k", "fp")
+	r := hold(t, s)
 	if l := state(t, s, "k", idempotency.InFlight); l.Fingerprint != "fp" || l.Token != "" {
 		t.Fatalf("record %+v", l)
 	}
-	time.Sleep(2 * lease)
+	if err := s.Extend(t.Context(), "k", r.Token, 0); err != nil {
+		t.Fatal(err)
+	}
 	state(t, s, "k", idempotency.Lapsed)
 	// Looking took nothing: the holder can still finish.
 	if err := s.Complete(t.Context(), "k", r.Token, []byte(`{"ok":1}`), ttl); err != nil {
@@ -331,14 +343,6 @@ func resolve(t *testing.T, s idempotency.Store) {
 			t.Fatalf("Resolve: %v", err)
 		}
 	}
-	hold := func() idempotency.Record {
-		t.Helper()
-		r, err := s.Acquire(ctx, "k", "fp", time.Hour, ttl)
-		if err != nil || r.State != idempotency.Acquired {
-			t.Fatalf("Acquire: %+v, %v", r, err)
-		}
-		return r
-	}
 	extend := func(r idempotency.Record, lease time.Duration) {
 		t.Helper()
 		if err := s.Extend(ctx, "k", r.Token, lease); err != nil {
@@ -347,7 +351,7 @@ func resolve(t *testing.T, s idempotency.Store) {
 	}
 	refused("without a record", idempotency.Record{State: idempotency.Done})
 	refused("of a free key", state(t, s, "k", idempotency.Free))
-	r := hold()
+	r := hold(t, s)
 	refused("of a held key", state(t, s, "k", idempotency.InFlight))
 	extend(r, 0)
 	lapsed := state(t, s, "k", idempotency.Lapsed)
@@ -374,7 +378,7 @@ func resolve(t *testing.T, s idempotency.Store) {
 
 	// A lapsed hold can be settled too, and then its holder is too late.
 	for _, result := range [][]byte{[]byte("known"), nil} {
-		r = hold()
+		r = hold(t, s)
 		extend(r, 0)
 		resolved(state(t, s, "k", idempotency.Lapsed), result)
 		if err := s.Complete(ctx, "k", r.Token, []byte("late"), ttl); !errors.Is(err, idempotency.ErrNotHolder) {
@@ -387,7 +391,7 @@ func resolve(t *testing.T, s idempotency.Store) {
 
 	// Resolving does not change how long the key is remembered.
 	const kept = 20 * lease
-	if err := s.Complete(ctx, "k", hold().Token, []byte("unknown"), kept); err != nil {
+	if err := s.Complete(ctx, "k", hold(t, s).Token, []byte("unknown"), kept); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(kept / 2)

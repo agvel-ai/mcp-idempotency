@@ -29,20 +29,28 @@ func TestPowerCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var disk atomic.Pointer[[]byte] // the log as last synced
-	s.SetSync(func(path string) error {
-		log, err := os.ReadFile(path)
-		time.Sleep(2 * time.Millisecond)
-		disk.Store(&log)
-		return err
-	})
-
 	type fact struct {
 		state  idempotency.State
 		effect bool
 	}
+	// cut is a power cut: what is on the disk, and what callers had been told.
+	type cut struct {
+		log   []byte
+		facts map[string]fact
+	}
 	var mu sync.Mutex
 	told := map[string]fact{}
+	var disk []byte // the log as last synced
+	var cuts []cut
+	s.SetSync(func(path string) error {
+		log, err := os.ReadFile(path)
+		time.Sleep(2 * time.Millisecond) // in which nobody may be told what is in log
+		mu.Lock()
+		defer mu.Unlock()
+		cuts = append(cuts, cut{disk, maps.Clone(told)})
+		disk = log
+		return err
+	})
 	tell := func(key string, f fact) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -98,29 +106,20 @@ func TestPowerCut(t *testing.T) {
 			}
 		})
 	}
-	over := make(chan struct{})
-	go func() { wg.Wait(); close(over) }()
+	wg.Wait()
+	cuts = append(cuts, cut{disk, told})
 
 	checked := 0
-	for running := true; running; {
-		select {
-		case <-over:
-			running = false
-		case <-time.After(5 * time.Millisecond):
-		}
-		mu.Lock()
-		facts := maps.Clone(told)
-		mu.Unlock()
-		log := disk.Load()
-		if log == nil {
+	for _, c := range cuts {
+		if c.log == nil {
 			continue
 		}
 		after := filepath.Join(t.TempDir(), "keys.db")
-		if err := errors.Join(os.WriteFile(after, database, 0o600), os.WriteFile(after+"-wal", *log, 0o600)); err != nil {
+		if err := errors.Join(os.WriteFile(after, database, 0o600), os.WriteFile(after+"-wal", c.log, 0o600)); err != nil {
 			t.Fatal(err)
 		}
 		restarted := open(t, after)
-		for key, f := range facts {
+		for key, f := range c.facts {
 			checked++
 			r, err := restarted.Lookup(ctx, key)
 			if err != nil {

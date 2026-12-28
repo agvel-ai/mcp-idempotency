@@ -377,27 +377,37 @@ func TestKeyTakenAfterBadConnection(t *testing.T) {
 }
 
 // Acquire returns when its caller gives up, and does not leave the key held.
+//
+// What it leaves to do goes on after it returned, so each case has connections of
+// its own: that work would use up the faults meant for the next case.
 func TestAcquireEndsWithContext(t *testing.T) {
-	db, lossy := openLossy(t)
-	s, table := newStore(t, db)
-	acquired(t, s, "first") // which also sweeps
-	giveUp := func(key string) {
+	open := func(t *testing.T) (*sql.DB, *lossyConnector, *postgresstore.Store, string) {
+		db, lossy := openLossy(t)
+		s, table := newStore(t, db)
+		acquired(t, s, "first") // which also sweeps
+		return db, lossy, s, table
+	}
+	giveUp := func(t *testing.T, s *postgresstore.Store) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		began := time.Now()
-		if r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour); err == nil {
+		if r, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour); err == nil {
 			t.Fatalf("Acquire: %+v", r)
 		}
 		if d := time.Since(began); d > time.Second {
 			t.Errorf("returned after %v", d)
 		}
 	}
-	becomes := func(key string, want idempotency.State) {
+	// eventually takes the key once what was left to do is done.
+	eventually := func(t *testing.T, s *postgresstore.Store, takenOver bool) {
 		t.Helper()
 		for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
-			r, err := s.Lookup(t.Context(), key)
-			if err == nil && r.State == want {
+			r, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour)
+			if err == nil && r.State == idempotency.Acquired {
+				if r.TakenOver != takenOver {
+					t.Errorf("got %+v, want TakenOver: %v", r, takenOver)
+				}
 				return
 			}
 			if time.Since(began) > 5*time.Second {
@@ -406,41 +416,43 @@ func TestAcquireEndsWithContext(t *testing.T) {
 		}
 	}
 
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN ACCESS EXCLUSIVE MODE`); err != nil {
-		t.Fatal(err)
-	}
-	giveUp("locked")
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	becomes("locked", idempotency.Free)
-	acquired(t, s, "locked")
-
-	lossy.loseClaim.Store(true)
-	lossy.outage.Store(1000) // longer than the caller waits
-	giveUp("committed")
-	lossy.outage.Store(0)
-	becomes("committed", idempotency.Free)
-	acquired(t, s, "committed")
-
+	t.Run("before the claim", func(t *testing.T) {
+		db, _, s, table := open(t)
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		giveUp(t, s)
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, s, false)
+	})
+	t.Run("after the claim", func(t *testing.T) {
+		_, lossy, s, _ := open(t)
+		lossy.loseClaim.Store(true)
+		lossy.outage.Store(1000) // longer than the caller waits
+		giveUp(t, s)
+		lossy.outage.Store(0)
+		eventually(t, s, false)
+	})
 	// If the claim took over from a call that vanished, that call may have acted,
 	// and the next retry has to know.
-	if _, err := s.Acquire(t.Context(), "vanished", "fp", 0, time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	lossy.lose.Store(true)
-	lossy.outage.Store(1000) // longer than the caller waits
-	giveUp("vanished")
-	lossy.outage.Store(0)
-	becomes("vanished", idempotency.Lapsed)
-	if r, err := s.Acquire(t.Context(), "vanished", "fp", time.Minute, time.Hour); err != nil || r.State != idempotency.Acquired || !r.TakenOver {
-		t.Errorf("Acquire after a vanished call: %+v, %v", r, err)
-	}
+	t.Run("after a takeover", func(t *testing.T) {
+		_, lossy, s, _ := open(t)
+		if _, err := s.Acquire(t.Context(), "k", "fp", 0, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		lossy.lose.Store(true)
+		lossy.outage.Store(1000) // longer than the caller waits
+		giveUp(t, s)
+		lossy.outage.Store(0)
+		eventually(t, s, true)
+	})
 }
 
 // When the database refuses a claim there is nothing to find out, so the error

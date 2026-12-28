@@ -349,14 +349,15 @@ func TestRT_ReplayFidelity(t *testing.T) {
 
 func TestRT_CancelWedgesKeyEvenWhenHandlerDidNothing(t *testing.T) {
 	var acted atomic.Int64
+	connection := make(chan struct{})
 	srv := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "t"}, nil)
 	srv.AddTool(&mcp.Tool{Name: "charge", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			select { // waiting in a queue for a connection; nothing has happened yet
+			select { // nothing has happened yet
 			case <-ctx.Done():
 				return &mcp.CallToolResult{IsError: true, Meta: mcp.Meta{"retryable": true},
 					Content: []mcp.Content{&mcp.TextContent{Text: "cancelled before any work"}}}, nil
-			case <-time.After(60 * time.Millisecond):
+			case <-connection:
 			}
 			acted.Add(1)
 			return &mcp.CallToolResult{}, nil
@@ -372,6 +373,7 @@ func TestRT_CancelWedgesKeyEvenWhenHandlerDidNothing(t *testing.T) {
 	if !ok {
 		t.Fatalf("err = %v", err)
 	}
+	close(connection)
 	patient := rtPair(t, srv)
 	res, err := patient.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{},
 		Meta: mcp.Meta{MetaKey: u.Key}})
