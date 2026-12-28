@@ -294,7 +294,7 @@ func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
 			d := call{
 				opts: &opts, store: store, next: next,
 				method: method, req: ctr, tool: ctr.Params.Name, effect: effect,
-				key: key, storeKey: storeKey(scope, key),
+				key: key, rawKey: raw, storeKey: storeKey(scope, key),
 			}
 			return d.serve(ctx)
 		}
@@ -347,7 +347,7 @@ func markTools(lt *mcp.ListToolsResult, covers func(string) bool) *mcp.ListTools
 // storeKey is what a store knows a key by. The scope's length keeps a scope
 // and key from running into each other.
 func storeKey(scope, key string) string {
-	return fmt.Sprintf("%d:%s|%s", len(scope), scope, key)
+	return strconv.Itoa(len(scope)) + ":" + scope + "|" + key
 }
 
 // call is one keyed tools/call on its way through [Dedupe].
@@ -360,6 +360,7 @@ type call struct {
 	tool   string
 	effect Effect
 	key    string // as the client sent it
+	rawKey any    // the same
 	// storeKey is key within its scope.
 	storeKey string
 	fp       string
@@ -424,7 +425,7 @@ func (c *call) answer(ctx context.Context, rec Record) (res mcp.Result, err erro
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "stored result: " + err.Error()}, true
 		}
 		c.event(StatusReplayed)
-		return withStatus(stored, c.key, StatusReplayed), nil, true
+		return c.withStatus(stored, StatusReplayed), nil, true
 	case InFlight:
 		wait := time.Until(c.deadline)
 		if wait <= 0 {
@@ -549,48 +550,73 @@ func (c *call) storeCtx(ctx context.Context) (context.Context, context.CancelFun
 // its key, even after another call takes the key over.
 func (c *call) runsOnce() bool { return c.effect == OneShot && c.opts.Check == nil }
 
-// renew keeps the lease alive until stop is called, so that a slow handler is
-// not mistaken for a dead one. The lease was last renewed at held or later. If
-// the key is taken over anyway (the process stalled past the lease), or may have
-// been (the store cannot be reached), it cancels the handler, unless a call that
-// takes the key will not run the tool.
-func (c *call) renew(ctx context.Context, token string, held time.Time, cancelHandler context.CancelCauseFunc) (stop func()) {
-	quit := make(chan struct{})
-	done := make(chan struct{})
-	period := max(c.opts.Lease/3, time.Millisecond)
-	go func() {
-		defer close(done)
-		t := time.NewTicker(period)
-		defer t.Stop()
-		for {
-			select {
-			case <-quit:
-				return
-			case <-t.C:
-				began := time.Now()
-				// Give up on the store no later than the lease ends.
-				sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(c.opts.Lease-elapsed(held), period))
-				err := c.store.Extend(sctx, c.storeKey, token, c.opts.Lease)
-				cancel()
-				lost := errors.Is(err, ErrNotHolder)
-				if err == nil {
-					held = began
-				}
-				if !c.runsOnce() && (lost || elapsed(held) >= c.opts.Lease) {
-					cancelHandler(ErrLeaseLost)
-				}
-				if lost {
-					return
-				}
-				select {
-				case <-quit: // before the next tick, which may be due already
-					return
-				default:
-				}
-			}
-		}
-	}()
-	return sync.OnceFunc(func() { close(quit); <-done })
+// renewal keeps a lease alive until stop is called, so that a slow handler is not
+// mistaken for a dead one. If the key is taken over anyway (the process stalled
+// past the lease), or may have been (the store cannot be reached), it cancels the
+// handler, unless a call that takes the key will not run the tool.
+//
+// A call that ends before its lease needs renewing costs a timer and no goroutine.
+type renewal struct {
+	c      *call
+	ctx    context.Context
+	token  string
+	held   time.Time // the lease was last renewed then or later
+	period time.Duration
+	cancel context.CancelCauseFunc // of the handler
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
+	busy    chan struct{} // closed when the latest renewal is over
+}
+
+func (r *renewal) start() {
+	r.period = max(r.c.opts.Lease/3, time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.timer = time.AfterFunc(r.period, r.renew)
+}
+
+// stop waits for a renewal under way.
+func (r *renewal) stop() {
+	r.mu.Lock()
+	r.stopped = true
+	r.timer.Stop()
+	busy := r.busy
+	r.mu.Unlock()
+	if busy != nil {
+		<-busy
+	}
+}
+
+func (r *renewal) renew() {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	over := make(chan struct{})
+	defer close(over)
+	r.busy = over
+	r.mu.Unlock()
+
+	c, began := r.c, time.Now()
+	// Give up on the store no later than the lease ends.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), max(c.opts.Lease-elapsed(r.held), r.period))
+	err := c.store.Extend(ctx, c.storeKey, r.token, c.opts.Lease)
+	cancel()
+	lost := errors.Is(err, ErrNotHolder)
+	if err == nil {
+		r.held = began
+	}
+	if !c.runsOnce() && (lost || elapsed(r.held) >= c.opts.Lease) {
+		r.cancel(ErrLeaseLost)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !lost && !r.stopped {
+		r.timer.Reset(max(r.period-time.Since(began), 0))
+	}
 }
 
 // elapsed is the time since t, by whichever of the two clocks says more: the
@@ -606,7 +632,9 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 	info := CallInfo{Key: c.key, TakenOver: rec.TakenOver, Fence: rec.Fence}
 	hctx, cancelHandler := context.WithCancelCause(context.WithValue(ctx, infoCtx, info))
 	defer cancelHandler(nil)
-	stopRenewing := c.renew(ctx, rec.Token, began, cancelHandler)
+	lease := renewal{c: c, ctx: ctx, token: rec.Token, held: began, cancel: cancelHandler}
+	lease.start()
+	stopRenewing := lease.stop
 	finished := false
 	defer func() {
 		stopRenewing()
@@ -656,9 +684,9 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 		case errLost:
 			return nil, c.unsettled(lost)
 		case errUnrecorded:
-			return withStatus(ctr, c.key, StatusUnrecorded), nil
+			return c.withStatus(ctr, StatusUnrecorded), nil
 		}
-		return withStatus(ctr, c.key, StatusReleased), nil
+		return c.withStatus(ctr, StatusReleased), nil
 	case hctx.Err() != nil && (err != nil || ctr == nil || ctr.IsError),
 		err != nil && !refused(err):
 		// Cancelled mid-run, or failed in a way that says nothing about
@@ -696,9 +724,9 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 	case errLost:
 		return nil, c.unsettled(lost)
 	case errUnrecorded:
-		return withStatus(ctr, c.key, StatusUnrecorded), nil
+		return c.withStatus(ctr, StatusUnrecorded), nil
 	}
-	return withStatus(ctr, c.key, StatusExecuted), nil
+	return c.withStatus(ctr, StatusExecuted), nil
 }
 
 // ready is the last look before the tool runs. It returns an error if the
@@ -768,7 +796,7 @@ func (c *call) settleVanished(ctx context.Context, rec Record, info CallInfo, st
 		if v.Result == nil {
 			return nil, c.notKept(), true
 		}
-		return withStatus(v.Result, c.key, StatusReplayed), nil, true
+		return c.withStatus(v.Result, StatusReplayed), nil, true
 	}
 	stopRenewing()
 	c.interrupted(ctx, rec)
@@ -907,15 +935,13 @@ func asksForInput(r *mcp.CallToolResult) bool {
 
 // withStatus returns a copy of r whose _meta carries the key and status. It
 // never changes r, which the handler may still hold.
-func withStatus(r *mcp.CallToolResult, key, status string) *mcp.CallToolResult {
-	c := *r
-	c.Meta = maps.Clone(r.Meta)
-	if c.Meta == nil {
-		c.Meta = mcp.Meta{}
-	}
-	c.Meta[MetaKey] = key
-	c.Meta[MetaStatus] = status
-	return &c
+func (c *call) withStatus(r *mcp.CallToolResult, status any) *mcp.CallToolResult {
+	out := *r
+	out.Meta = make(mcp.Meta, len(r.Meta)+2)
+	maps.Copy(out.Meta, r.Meta)
+	out.Meta[MetaKey] = c.rawKey
+	out.Meta[MetaStatus] = status
+	return &out
 }
 
 // decodeResult restores a stored result. structuredContent is kept as the
@@ -925,6 +951,9 @@ func decodeResult(b []byte) (*mcp.CallToolResult, error) {
 	var r mcp.CallToolResult
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
+	}
+	if !bytes.Contains(b, []byte(`"_meta"`)) && !bytes.Contains(b, []byte(`"structuredContent"`)) {
+		return &r, nil
 	}
 	var raw struct {
 		Meta json.RawMessage `json:"_meta"`

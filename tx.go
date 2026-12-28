@@ -82,7 +82,7 @@ func (c *call) runTx(ctx context.Context, rec Record, tx Tx) (mcp.Result, error)
 		if err := c.rollBack(ctx, tx, "released", nil); err != nil {
 			return nil, err
 		}
-		return withStatus(ctr, c.key, StatusReleased), nil
+		return c.withStatus(ctr, StatusReleased), nil
 	case ctr.IsError:
 		// Keep the answer but not what the tool wrote before it failed.
 		sctx, cancel := c.storeCtx(ctx)
@@ -100,7 +100,7 @@ func (c *call) runTx(ctx context.Context, rec Record, tx Tx) (mcp.Result, error)
 	if err := c.commit(ctx, tx, data, outcome, nil); err != nil {
 		return nil, err
 	}
-	return withStatus(ctr, c.key, StatusExecuted), nil
+	return c.withStatus(ctr, StatusExecuted), nil
 }
 
 // commit commits the call's writes with data as its result, and returns then
