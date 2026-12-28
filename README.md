@@ -139,10 +139,25 @@ A second comparison runs **models** of six tools: small Go versions of each poli
 written from its source, not their own code. Against those, mcp-idempotency with
 `sqlitestore` is clean or honest in every scenario.
 
-**Cost of a deduplicated write.** 13 microseconds with `NewMemoryStore` and 8
-milliseconds with `sqlitestore`, on an Apple M4 Pro. On a GitHub runner with
-PostgreSQL on the same machine, `postgresstore` took 1.4 milliseconds and
-`sqlitestore` 1.2. A read-only call costs nothing measurable.
+**Speed.** Two servers, one PostgreSQL that forces every commit to disk, 16 callers,
+and a tool that writes a payment to that database, on an Apple M4 Pro:
+
+| | payments per second |
+|---|---:|
+| no protection | 2,004 |
+| **mcp-idempotency, `Transactional`** | **1,818** |
+| [mcp-retry-safe](https://github.com/ogdevhq/mcp-retry-safe) | 662 |
+| [mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency) | 655 |
+
+The lead comes from committing the payment and its record together, and shrinks on
+faster disks. For effects outside the database it is a tie, and some tools are faster
+with one caller or without a disk to wait for
+([all numbers](docs/EVALUATION.md#speed-beside-the-tools-real-code)).
+
+**Cost of a deduplicated write.** 11 microseconds with `NewMemoryStore`, and 7
+milliseconds with `sqlitestore` or `filestore`, most of it two syncs to disk. On a GitHub
+runner, `postgresstore` took 0.5 milliseconds, `sqlitestore` 0.8 and `filestore` 0.4.
+A read-only call costs nothing measurable.
 
 ## Usage
 
