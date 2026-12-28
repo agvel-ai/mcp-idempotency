@@ -43,7 +43,6 @@ type logFile struct {
 	info fs.FileInfo
 }
 
-// sync syncs the log at path.
 func (l *logFile) sync(path string) error {
 	// SQLite deletes the log when the last connection closes, and may start
 	// another one.
@@ -74,7 +73,6 @@ func (l *logFile) close() {
 	}
 }
 
-// maxReaders is how many callers can look at once.
 const maxReaders = 4
 
 // readers look at keys without waiting for whoever writes.

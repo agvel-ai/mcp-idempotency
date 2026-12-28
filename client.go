@@ -16,12 +16,12 @@ import (
 
 // ToolPolicy overrides what a tool's annotations say about it.
 type ToolPolicy struct {
-	// ReadOnly: the tool changes nothing, so any failure may be retried
-	// and no key is attached.
+	// ReadOnly: the tool changes nothing, so any failure may be retried and no
+	// key is attached.
 	ReadOnly bool
-	// Idempotent: calling the tool twice with the same arguments has the
-	// same effect as once, so a call of unknown outcome may be retried
-	// even if the server does not deduplicate.
+	// Idempotent: calling the tool twice with the same arguments has the same
+	// effect as once, so a call of unknown outcome may be retried even if the
+	// server does not deduplicate.
 	Idempotent bool
 	// NoRetry: never retry this tool, except to wait out a call that the
 	// server reports is still in progress under the same key.
@@ -33,14 +33,13 @@ type ServerDedupe int
 
 const (
 	// DedupeAuto trusts a tool to be deduplicated when its tools/list entry
-	// says so in _meta, as [Dedupe] marks it. Nothing on a tool's results
-	// changes that, since a result is easy to forge and says nothing about
-	// the next call.
+	// says so, as [Dedupe] marks it. Nothing on a tool's results changes that:
+	// a result is easy to forge.
 	DedupeAuto ServerDedupe = iota
 	// DedupeAssumed treats every server as deduplicating.
 	DedupeAssumed
-	// DedupeNever never counts on the server; writes of unknown outcome
-	// are retried only if the tool is idempotent.
+	// DedupeNever never counts on the server: a write of unknown outcome is
+	// retried only if the tool is idempotent.
 	DedupeNever
 )
 
@@ -49,9 +48,9 @@ type RetryOptions struct {
 	// MaxAttempts is the total number of attempts, the first included.
 	// Default 4.
 	MaxAttempts int
-	// BaseDelay is the backoff ceiling after the first failure; it doubles
-	// per attempt up to MaxDelay, and the wait is drawn uniformly below the
-	// ceiling ("full jitter"). Defaults 100ms and 5s.
+	// BaseDelay is the backoff ceiling after the first failure. It doubles per
+	// attempt up to MaxDelay, and the wait is drawn uniformly below it ("full
+	// jitter"). Defaults 100ms and 5s.
 	BaseDelay, MaxDelay time.Duration
 	// MaxElapsed bounds the total time spent on one call, waits included.
 	// Zero means no bound beyond the context's.
@@ -68,10 +67,10 @@ type RetryOptions struct {
 	// RetryableResult reports whether a tool error result asks to be
 	// retried. Default: IsError with _meta "retryable": true.
 	RetryableResult func(*mcp.CallToolResult) bool
-	// RetryableCodes lists JSON-RPC error codes worth retrying when a retry
-	// is safe. [CodeInProgress] is always retried. Such a code does not say
-	// whether the call ran, so if the retries fail too, the outcome is
-	// unknown. Default: none.
+	// RetryableCodes lists JSON-RPC error codes worth retrying when a retry is
+	// safe. [CodeInProgress] is always retried. Such a code does not say
+	// whether the call ran, so if the retries fail too, the outcome is unknown.
+	// Default: none.
 	RetryableCodes []int64
 
 	// OnAttempt, if set, is called after every attempt.
@@ -87,8 +86,10 @@ type Attempt struct {
 	Tool string
 	Key  string
 	N    int // 1 for the first attempt
-	// Outcome is "ok", "error" (a final error), "unknown" (no result, may
-	// have run), "retryable-result", "retryable-code" or "in-progress".
+	// Outcome is "ok", "error" (a final error), "unknown" (no answer, may have
+	// run), "retryable-result", "retryable-code", "in-progress", "not-started"
+	// (the server did not run it) or "server-unknown" (the server cannot tell
+	// either).
 	Outcome string
 	Err     error
 	// Safe reports whether a call of unknown outcome may be retried.
@@ -119,19 +120,17 @@ func (o *RetryOptions) defaults() {
 	}
 }
 
-// Retry returns client sending middleware that makes tools/call safe to
-// retry. Install it with [mcp.Client.AddSendingMiddleware].
+// Retry returns client sending middleware that makes tools/call safe to retry.
+// Install it with [mcp.Client.AddSendingMiddleware]. It acts only on sessions
+// of type [*mcp.ClientSession].
 //
-// It learns tool annotations from the tools/list results that pass through
-// it, so list tools on the session before calling them; a tool it has not
-// seen is treated as a non-idempotent write, the protocol's default.
+// It learns tool annotations from the tools/list results that pass through it,
+// so list tools on the session before calling them. A tool it has not seen is
+// treated as a non-idempotent write, the protocol's default.
 //
 // Annotations come from the server. A server that marks a write tool as
-// read-only gets it retried without a key; set [RetryOptions.Tools] for
-// servers you do not trust.
-//
-// Retry acts only on sessions of type [*mcp.ClientSession]; requests on any
-// other session pass through untouched.
+// read-only gets it retried without a key; set [RetryOptions.Tools] for servers
+// you do not trust.
 func Retry(opts RetryOptions) mcp.Middleware {
 	opts.defaults()
 	r := &retrier{opts: opts}
@@ -220,8 +219,7 @@ func (r *retrier) traits(st *sessionState, tool string) toolTraits {
 	if !ok {
 		return toolTraits{}
 	}
-	// idempotentHint is meaningful only when readOnlyHint is false; a
-	// read-only tool is idempotent by definition.
+	// idempotentHint has a meaning only when readOnlyHint is false.
 	return toolTraits{readOnly: a.ReadOnlyHint, idempotent: a.ReadOnlyHint || a.IdempotentHint}
 }
 
@@ -247,7 +245,6 @@ func keyFor(ctx context.Context, p *mcp.CallToolParams) string {
 	return NewKey()
 }
 
-// class is the client's reading of one attempt.
 type class int
 
 const (
@@ -301,12 +298,10 @@ func (r *retrier) classify(res mcp.Result, err error) (class, time.Duration) {
 		if slices.Contains(r.opts.RetryableCodes, we.Code) {
 			return clsRetryableCode, 0
 		}
-		// The server answered: the call did not run, or ran and failed
-		// in a way the server reports as final.
+		// The server answered: the call did not run, or its failure is final.
 		return clsFinal, 0
 	}
-	// No answer: a transport failure or a timeout. The request may or may
-	// not have reached the server.
+	// No answer: the request may or may not have reached the server.
 	return clsUnknown, 0
 }
 
@@ -379,7 +374,6 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 	}
 }
 
-// attempt sends the call once.
 func (r *retrier) attempt(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
 	if r.opts.AttemptTimeout > 0 {
 		var cancel context.CancelFunc
@@ -414,10 +408,10 @@ func mayRetry(cls class, err error, tr toolTraits, safe bool) (retry bool, reaso
 	return false, no
 }
 
-// settles reports whether the last answer also settles an earlier attempt
-// that got none, or that found the key in progress. An error speaks for its own attempt: "not started" does not
-// say that the first attempt did not start either. Only what the store says
-// about the key covers both.
+// settles reports whether the last answer also settles an earlier attempt that
+// got none, or that found the key in progress. An error speaks for its own
+// attempt: "not started" does not say that the first attempt did not start
+// either. Only what the store says about the key covers both.
 func settles(res mcp.Result, err error, dedupes bool) bool {
 	if err != nil {
 		we, ok := errors.AsType[*jsonrpc.Error](err)

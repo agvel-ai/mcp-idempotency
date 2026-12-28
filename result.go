@@ -26,7 +26,6 @@ func unknownOutcome(fence uint64) []byte {
 
 func isUnknown(stored []byte) bool { return bytes.HasPrefix(stored, unknownPrefix) }
 
-// encode returns what to store for a result, and the event that reports it.
 func (c *call) encode(res *mcp.CallToolResult, fence uint64) (data []byte, outcome string) {
 	data, err := json.Marshal(res)
 	switch {
@@ -52,8 +51,7 @@ func errString(err error, r *mcp.CallToolResult) string {
 	return "cancelled"
 }
 
-// withStatus returns a copy of r whose _meta carries the key and status. It
-// never changes r, which the handler may still hold.
+// withStatus never changes r, which the handler may still hold.
 func (c *call) withStatus(r *mcp.CallToolResult, status any) *mcp.CallToolResult {
 	out := *r
 	out.Meta = make(mcp.Meta, len(r.Meta)+2)
@@ -63,9 +61,8 @@ func (c *call) withStatus(r *mcp.CallToolResult, status any) *mcp.CallToolResult
 	return &out
 }
 
-// decodeResult restores a stored result. structuredContent is kept as the
-// stored bytes and _meta numbers as json.Number, so a replay carries the
-// same values as the first answer.
+// decodeResult keeps structuredContent as the stored bytes and numbers in _meta
+// as json.Number, so a replay carries the same values as the first answer.
 func decodeResult(b []byte) (*mcp.CallToolResult, error) {
 	var r mcp.CallToolResult
 	if err := json.Unmarshal(b, &r); err != nil {
@@ -106,7 +103,6 @@ func withRetryAfter(code int64, retryAfter time.Duration, msg string) error {
 	return &jsonrpc.Error{Code: code, Message: msg, Data: data}
 }
 
-// retryAfter reads the retryAfterMs hint from an error.
 func retryAfter(e *jsonrpc.Error) time.Duration {
 	var hint retryHint
 	if len(e.Data) == 0 || json.Unmarshal(e.Data, &hint) != nil || hint.RetryAfterMs < 0 {

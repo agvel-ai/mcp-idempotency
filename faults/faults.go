@@ -1,7 +1,6 @@
-// Package faults injects deterministic failures into MCP tool calls, to test
-// how an agent and its tools behave when the network loses requests and
-// responses. Each injector draws from a seeded generator, so a run with the
-// same seed and call order fails the same calls.
+// Package faults injects failures into MCP tool calls, to test how an agent and
+// its tools behave when the network loses requests and responses. A run with
+// the same seed and call order fails the same calls.
 package faults
 
 import (
@@ -78,8 +77,8 @@ func (in *Injector) roll(tool string) roll {
 		return roll{}
 	}
 	var r roll
-	// Always draw the same number of values, so one rate does not shift
-	// the sequence of another.
+	// Always draw three values, so one rate does not shift the sequence of
+	// another.
 	d, l, lat := in.rng.Float64(), in.rng.Float64(), in.rng.Float64()
 	if d < in.rates.Drop {
 		r.drop = true

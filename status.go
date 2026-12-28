@@ -17,27 +17,27 @@ const StatusToolName = "idempotency_status"
 
 // CallStatus is what [StatusTool] answers about a key.
 type CallStatus struct {
-	// Status is "completed", "result_not_kept" (the call ran, but there is
-	// no copy of its result), "in_progress", "unknown" (the call was
-	// interrupted and may have acted) or "not_found". Not found means that
-	// no call with the key is on record: none arrived yet, it was refused or
-	// left nothing behind, or it is older than the server remembers.
+	// Status is "completed", "result_not_kept" (the call ran, but there is no
+	// copy of its result), "in_progress", "unknown" (the call was interrupted
+	// and may have acted) or "not_found": no call with the key is on record,
+	// because none arrived yet, it was refused or left nothing behind, or it is
+	// older than the server remembers.
 	Status string `json:"status"`
 	// Result is the call's result, if completed.
 	Result json.RawMessage `json:"result,omitempty"`
-	// Digest is the SHA-256, in hexadecimal, of Result in the canonical form
-	// of RFC 8785. It stays the same for as long as the result is kept.
+	// Digest is the SHA-256, in hexadecimal, of Result in the canonical form of
+	// RFC 8785.
 	Digest string `json:"digest,omitempty"`
 }
 
 // StatusTool returns a read-only tool that tells a caller what became of a call
-// from its key alone, without the arguments and without running anything. It
-// serves an agent that lost its state but kept the key. Install it with
+// from its key alone, without running anything. It serves an agent that lost
+// its state but kept the key. Install it with
 //
 //	server.AddTool(idempotency.StatusTool(store, scope))
 //
-// scope must be the [DedupeOptions.Scope] of the server, so that callers see
-// only their own calls.
+// scope must be the server's [DedupeOptions.Scope], so that callers see only
+// their own calls.
 func StatusTool(store Store, scope func(ctx context.Context, req *mcp.CallToolRequest) string) (*mcp.Tool, mcp.ToolHandler) {
 	if store == nil || scope == nil {
 		panic("idempotency: StatusTool needs a Store and a scope")

@@ -13,23 +13,20 @@ import (
 )
 
 // CapabilityKey names what [Dedupe] adds to a server's experimental
-// capabilities in its initialize result, and to the _meta of each tool it
-// covers in tools/list. [Retry] trusts a tool to be deduplicated only when
-// that tool's _meta says so.
+// capabilities, and to the _meta of each tool it covers in tools/list. [Retry]
+// trusts only the latter.
 const CapabilityKey = "idempotency"
 
-// ErrLeaseLost is the cause set on a handler's context when the call's key
-// was taken over by another call while the handler ran, or may have been
-// because the store could not be reached for a whole lease. The handler should
-// stop: whatever it does next may duplicate its successor's work. A handler
-// that writes to a resource should pass [CallInfo.Fence] with the write, so
-// the resource itself can refuse a stale holder.
+// ErrLeaseLost is the cause set on a handler's context when another call took
+// its key over, or may have because the store was out of reach for a whole
+// lease. The handler should stop: whatever it does next may be done twice. A
+// resource can refuse a stale holder by itself if it is sent [CallInfo.Fence].
 var ErrLeaseLost = errors.New("idempotency: lease lost to another call")
 
-// Effect says how a tool acts on the world, which decides what [Dedupe] can
-// promise when a call vanishes: its process dies, or stalls past the lease. It
-// also decides what a call that fails partway leaves behind. If you change a
-// tool's effect, calls that vanished before are treated by the new one.
+// Effect says how a tool acts on the world, and so what [Dedupe] can promise
+// when a call fails partway or vanishes: its process dies, or stalls past the
+// lease. After a change of effect, calls that vanished before are treated by
+// the new one.
 type Effect int
 
 const (
@@ -38,16 +35,14 @@ const (
 	// [DedupeOptions.Check] can find it out.
 	OneShot Effect = iota
 	// Repeatable tools are safe to run again with the same key, because they
-	// pass [CallInfo.Key] or [CallInfo.Fence] to a backend that acts once
-	// for it. A call that vanished or failed partway is run again, with
-	// [CallInfo.TakenOver] set and a higher fence. If such a run says that it
-	// did nothing, that settles nothing: the run before it may have acted.
+	// pass [CallInfo.Key] or [CallInfo.Fence] to a backend that acts once for
+	// it. A call that vanished or failed partway is run again. If that run says
+	// it did nothing, that settles nothing: the one before it may have acted.
 	Repeatable
-	// Transactional tools act only through [TxFromContext], in the store's
-	// own database. Their writes and the record of the call commit together,
-	// so the effect happens exactly once wherever a server dies. A call that
-	// asks for more input keeps nothing it wrote. The store must be a
-	// [TxStore].
+	// Transactional tools act only through [TxFromContext], in the store's own
+	// database, so the store must be a [TxStore]. Their writes and the record
+	// of the call commit together: the effect happens exactly once wherever a
+	// server dies. A call that asks for more input keeps nothing it wrote.
 	Transactional
 )
 
@@ -67,37 +62,33 @@ const (
 	Unsure Finding = iota
 	// Happened: the call took effect.
 	Happened
-	// DidNotHappen: the call did not take effect and no longer can. The tool
-	// is run again. The first call's server may have stalled just before it
-	// sent the request, or the request may still be on its way, so finding
-	// nothing at the provider is not enough on its own: wait out the time
-	// that can take, or answer Unsure.
+	// DidNotHappen: the call did not take effect and no longer can. The tool is
+	// run again. Finding nothing at the provider is not enough: the first
+	// call's server may have stalled just before it sent the request, or the
+	// request may be on its way. Wait out the time that can take, or answer
+	// Unsure.
 	DidNotHappen
 )
 
-// SingleTenant is a [DedupeOptions.Scope] for a server whose callers all
-// share one namespace of keys: a server with one user, or one whose callers
-// trust each other. Any caller can then replay any other caller's result by
-// sending its key.
+// SingleTenant is a [DedupeOptions.Scope] for a server with one user, or whose
+// callers trust each other: any of them can replay another's result by sending
+// its key.
 func SingleTenant(context.Context, *mcp.CallToolRequest) string { return "single-tenant" }
 
 // DedupeOptions configures [Dedupe].
 type DedupeOptions struct {
-	// Scope returns the namespace of a call's key, such as the tenant or
-	// the subject of the caller's access token, so that callers cannot
-	// collide with or read each other's results. It is required: use
-	// [SingleTenant] to share one namespace on purpose. A call whose scope
-	// is empty is refused.
+	// Scope returns the namespace of a call's key, such as the tenant or the
+	// subject of the caller's access token, so that callers cannot collide with
+	// or read each other's results. It is required, and a call whose scope is
+	// empty is refused. See [SingleTenant].
 	Scope func(ctx context.Context, req *mcp.CallToolRequest) string
-	// Covers reports which tools are deduplicated. Only those are marked
-	// in tools/list, so clients retry only those after a lost response.
-	// Default: every tool.
+	// Covers reports which tools are deduplicated. Only those are marked in
+	// tools/list. Default: every tool.
 	Covers func(tool string) bool
 	// RequireKey reports covered tools that refuse a call without a key,
 	// with an invalid-params error. Default: none.
 	RequireKey func(tool string) bool
-	// Effects says how each tool acts on the world. A tool that is not
-	// listed is [OneShot].
+	// Effects says how each tool acts on the world. Default: [OneShot].
 	Effects map[string]Effect
 	// Check, if set, finds out whether a [OneShot] call that vanished or
 	// failed partway took effect, usually by asking the provider for the
@@ -121,10 +112,9 @@ type DedupeOptions struct {
 	// MaxKeyAge is how old a key without a record may be, if it says when it
 	// was made. Default, and at most, TTL.
 	MaxKeyAge time.Duration
-	// Lease is how long a holder may go without renewing before another
-	// call may take its key over. The middleware renews it while the
-	// handler runs, so it lapses only when the process dies or stalls.
-	// Default 30s.
+	// Lease is how long a holder may go without renewing before another call
+	// may take its key over. It is renewed while the handler runs, so it lapses
+	// only when the process dies or stalls. Default 30s.
 	Lease time.Duration
 	// InFlightWait is how long a duplicate waits for the call holding its
 	// key before it gets a [CodeInProgress] error. Default 5s.
@@ -133,14 +123,14 @@ type DedupeOptions struct {
 	// still returned, but a retry gets [CodeResultNotKept] instead of a
 	// copy. Default 1 MiB.
 	MaxResultBytes int
-	// Cache reports whether a result is kept for replay. A result that is
-	// not kept releases the key, so a retry runs the tool again. Default:
-	// keep every result except an error that sets _meta "retryable": true,
-	// which is how a tool says it did nothing and may be called again. An
-	// ordinary error result is kept, because the tool may have acted
-	// before it failed. Input-required results are never kept. A
-	// Transactional call that succeeded is remembered either way: a retry
-	// gets [CodeResultNotKept].
+	// Cache reports whether a result is kept for replay. If not, the key is
+	// released, so a retry runs the tool again. Default: keep all but an error
+	// that sets _meta "retryable": true, which is how a tool says it did
+	// nothing. An ordinary error result is kept, because the tool may have
+	// acted before it failed.
+	//
+	// Input-required results are never kept. A Transactional call that
+	// succeeded is remembered either way: a retry gets [CodeResultNotKept].
 	Cache func(res *mcp.CallToolResult) bool
 	// OnEvent, if set, is called for every keyed call with what happened.
 	OnEvent func(DedupeEvent)
@@ -191,24 +181,21 @@ func (o *DedupeOptions) defaults() {
 	}
 }
 
-// Dedupe returns server receiving middleware that runs each keyed
-// tools/call at most once per key while its record lives, and tells clients
-// so: it adds the [CapabilityKey] capability to the initialize result and
-// marks each covered tool in tools/list. Install it with
-// [mcp.Server.AddReceivingMiddleware]. Every replica of a server must share
-// one store.
+// Dedupe returns server receiving middleware that runs each keyed tools/call at
+// most once per key while its record lives, and marks the tools it covers (see
+// [CapabilityKey]). Install it with [mcp.Server.AddReceivingMiddleware]. Every
+// replica of a server must share one store.
 //
 // An error result is kept and replayed like any other. That includes an error
 // from a handler added with [mcp.AddTool], which the SDK turns into an error
 // result unless it is a bare [*jsonrpc.Error]. An error that does reach Dedupe
-// (a bare one, or any error of a [mcp.ToolHandler]) is answered as
-// [CodeOutcomeUnknown], because it does not say whether the tool acted first.
-// The exception is a bare [*jsonrpc.Error] with the code for invalid params or
-// method not found: it means the call was refused, and releases the key, so a
-// handler must not return one after it has acted.
+// is answered as [CodeOutcomeUnknown], because it does not say whether the tool
+// acted first. The exception is a bare [*jsonrpc.Error] with the code for
+// invalid params or method not found: it means the call was refused, and
+// releases the key, so a handler must not return one after it has acted.
 //
-// Dedupe panics if store or opts.Scope is nil, or if a tool is Transactional and
-// store is not a [TxStore].
+// Dedupe panics if store or opts.Scope is nil, or if a tool is Transactional
+// and store is not a [TxStore].
 func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
 	if store == nil {
 		panic("idempotency: Dedupe needs a Store")
@@ -228,8 +215,7 @@ func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
 			case "initialize", "server/discover":
-				// Older clients learn capabilities from initialize, newer
-				// ones from server/discover.
+				// Newer clients learn capabilities from server/discover.
 				res, err := next(ctx, method, req)
 				if err != nil {
 					return res, err
@@ -312,8 +298,7 @@ func invalidParams(format string, args ...any) error {
 	return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf(format, args...)}
 }
 
-// advertise returns a copy of caps that announces Dedupe. The SDK may share
-// caps between sessions, so nothing is changed in place.
+// advertise changes a copy, as the SDK may share caps between sessions.
 func advertise(caps *mcp.ServerCapabilities, ttl time.Duration) *mcp.ServerCapabilities {
 	out := mcp.ServerCapabilities{}
 	if caps != nil {
@@ -326,8 +311,8 @@ func advertise(caps *mcp.ServerCapabilities, ttl time.Duration) *mcp.ServerCapab
 	return &out
 }
 
-// markTools returns a copy of lt in which every covered tool's _meta
-// carries {"idempotency": {"dedupe": true}}.
+// markTools returns a copy of lt in which the _meta of every covered tool says
+// so.
 func markTools(lt *mcp.ListToolsResult, covers func(string) bool) *mcp.ListToolsResult {
 	out := *lt
 	out.Tools = make([]*mcp.Tool, len(lt.Tools))

@@ -282,10 +282,8 @@ func (w *writer) number() error {
 		return fmt.Errorf("jcs: number %q: %w", text, err)
 	}
 	if math.Abs(f) >= maxExact {
-		// Above 2^53 a double cannot hold every integer, so two
-		// different ids would round to one number. Write integers
-		// there exactly instead. This departs from RFC 8785, which
-		// compares them as doubles; it keeps distinct ids distinct.
+		// From here on a double does not hold every integer, and two ids would
+		// round to one. Unlike RFC 8785, write integers exactly.
 		if r, ok := new(big.Rat).SetString(string(text)); ok && r.IsInt() {
 			w.out = r.Num().Append(w.out, 10)
 			return nil
@@ -339,12 +337,11 @@ func appendString(out, s []byte) []byte {
 	return append(out, '"')
 }
 
-// maxExact is 2^53, the largest magnitude below which a float64 holds
-// every integer.
+// maxExact is the largest magnitude below which a float64 holds every integer.
 const maxExact = 1 << 53
 
-// formatNumber writes f the way ECMAScript's Number.prototype.toString does,
-// which is what RFC 8785 section 3.2.2.3 asks for.
+// formatNumber writes f as ECMAScript's Number.prototype.toString does, which
+// RFC 8785 section 3.2.2.3 asks for.
 func formatNumber(f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", errors.New("jcs: NaN and Infinity are not valid JSON")

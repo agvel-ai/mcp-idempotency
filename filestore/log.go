@@ -119,7 +119,7 @@ func appendString[T string | []byte](b []byte, v T) []byte {
 	return append(binary.AppendUvarint(b, uint64(len(v))), v...)
 }
 
-// flush writes the next block and syncs it. It runs once at a time.
+// flush writes the next block and syncs it. Only onesync calls it, one at a time.
 func (s *Store) flush() error {
 	s.mu.Lock()
 	b, seq, at, seg := s.block, s.seq, s.at, s.segs[len(s.segs)-1]

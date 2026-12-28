@@ -44,24 +44,20 @@ func (s State) String() string {
 // Record is what a [Store] reports about a key.
 type Record struct {
 	State State
-	// Fingerprint is the fingerprint stored with the key, which the
-	// server compares with the incoming call's.
+	// Fingerprint is the one stored with the key, to compare with the incoming
+	// call's.
 	Fingerprint string
 	// Result is the stored result, for Done.
 	Result []byte
-	// Token identifies this holder, for Acquired. Extend, Complete and
-	// Release take it.
+	// Token identifies this holder to Extend, Complete and Release, for
+	// Acquired.
 	Token string
-	// Fence is the number of the acquisition that made the record, for
-	// Acquired and from Lookup. It grows with every acquisition made through
-	// the store. A holder passes it to the resource it writes to, which
-	// rejects a write carrying a fence lower than one it has already
-	// seen for the same key. That is what stops a paused holder whose
-	// lease lapsed from acting after its successor did. A store that
-	// loses its data starts again from a low fence.
+	// Fence is the number of the acquisition that made the record, for Acquired
+	// and from Lookup. It grows with every acquisition made through the store,
+	// unless the store loses its data. See [CallInfo.Fence] for its use.
 	Fence uint64
-	// TakenOver, for Acquired, reports that the key was held by a caller
-	// whose lease lapsed before it finished. That caller may have acted.
+	// TakenOver, for Acquired, reports that the key was held by a caller whose
+	// lease lapsed before it finished. That caller may have acted.
 	TakenOver bool
 	// Vanished, if TakenOver, is the fence of that caller.
 	Vanished uint64
@@ -79,20 +75,19 @@ var ErrNotHolder = errors.New("idempotency: not the holder of this key")
 // Nothing ran, so the call is safe to retry later.
 var ErrStoreFull = errors.New("idempotency: store is full")
 
-// Store keeps one record per key. Implementations must be linearizable per
-// key, and every replica of a server must share one store: a retry that
-// lands on a replica with a different store runs the call again. The
-// storetest package checks an implementation against these rules.
+// Store keeps one record per key. Implementations must be linearizable per key,
+// and every replica of a server must share one store: a retry that lands on a
+// replica with a different store runs the call again. The storetest package
+// checks an implementation against these rules.
 //
-// A key holds bytes a client chose, a zero byte included, so a store must
-// not keep it in a column type that alters or refuses some of them. If the
-// answer to a write is lost, a store should find out what became of it, above
-// all for Acquire: a key held by nobody who knows of it looks like that of a
-// call that vanished.
+// A key holds bytes a client chose, a zero byte included, so a store must not
+// keep it in a column type that alters or refuses some of them. If the answer
+// to a write is lost, a store should find out what became of it, above all for
+// Acquire: a key held by nobody who knows of it looks like that of a call that
+// vanished.
 //
-// A lease is how long a holder may go without renewing before another
-// caller may take the key over. A holder keeps the key past its lease until
-// someone takes it over: Extend and Complete succeed for the current token.
+// A holder that does not renew its lease in time keeps the key until another
+// caller takes it over: Extend and Complete succeed for the current token.
 type Store interface {
 	// Acquire returns Acquired with a new token and fence if the key is
 	// free, or if its holder's lease lapsed and fingerprint is the stored one
@@ -102,8 +97,8 @@ type Store interface {
 	// keep is how long to remember the key after its lease lapses, so that a
 	// late retry still learns that the outcome is unknown.
 	Acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (Record, error)
-	// Extend renews the holder's lease.
-	// A lease of zero ends it now, so the next Acquire takes the key over.
+	// Extend renews the holder's lease. A lease of zero ends it now, so the
+	// next Acquire takes the key over.
 	Extend(ctx context.Context, key, token string, lease time.Duration) error
 	// Complete stores result for replay for ttl and ends the hold.
 	Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error
@@ -152,8 +147,8 @@ type Tx interface {
 // tool's writes were committed.
 var ErrRolledBack = errors.New("idempotency: transaction rolled back")
 
-// Waiter is an optional [Store] extension that lets duplicates wake as soon
-// as the holder finishes, instead of polling.
+// Waiter is an optional [Store] extension that lets duplicates wake as soon as
+// the holder finishes, instead of polling.
 type Waiter interface {
 	// Wait returns a channel closed when the current hold on key ends, or
 	// nil if no one holds it.

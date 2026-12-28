@@ -156,15 +156,14 @@ func refused(err error) bool {
 	return state != ""
 }
 
-// settleTimeout bounds how long Acquire takes to find out what became of a claim
-// without an answer.
+// settleTimeout bounds the search for a claim without an answer.
 const settleTimeout = 5 * time.Second
 
-// lostClaim finds out what became of a claim that failed with cause, which does
-// not say if it was committed. If it was, the call holds the key after all, as
-// was says.
+// lostClaim finds out if a claim that failed with cause was committed all the
+// same. If it was, the call holds the key, as was says.
 //
-// If ctx ends, it returns at once, and a key that was taken is given back later.
+// If ctx ends, it returns at once, and a key that was taken is given back
+// later.
 func (s *Store) lostClaim(ctx context.Context, key string, lease, keep time.Duration, was idempotency.Record, cause error) (idempotency.Record, error) {
 	type answer struct {
 		rec idempotency.Record
@@ -200,7 +199,7 @@ func (s *Store) lostClaim(ctx context.Context, key string, lease, keep time.Dura
 // findClaim does the work of lostClaim, for a caller that is there until caller
 // ends.
 //
-// If the claim was not committed, it may still be on its way to the database. An
+// A claim that was not committed may still be on its way to the database. An
 // expired row then keeps it from taking the key for a call that has given up: a
 // claim in one statement does not touch a key that has a row.
 //

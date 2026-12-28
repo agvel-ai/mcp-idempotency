@@ -129,8 +129,7 @@ func (w *writer) transact(batch []*job) []*job {
 	return batch
 }
 
-// apply makes the changes of jobs in tx and ends it. An error means that none was
-// made.
+// apply makes the changes of jobs in tx and ends it, or fails and makes none.
 func (w *writer) apply(tx *sql.Tx, jobs []*job) error {
 	now := time.Now()
 	for _, j := range jobs {

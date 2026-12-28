@@ -7,12 +7,13 @@ import (
 	"time"
 )
 
-// renewal keeps a lease alive until stop is called, so that a slow handler is not
-// mistaken for a dead one. If the key is taken over anyway (the process stalled
-// past the lease), or may have been (the store cannot be reached), it cancels the
-// handler, unless a call that takes the key will not run the tool.
+// renewal keeps a lease alive until stop is called, so that a slow handler is
+// not mistaken for a dead one. If the key is taken over anyway (the process
+// stalled past the lease), or may have been (the store cannot be reached), it
+// cancels the handler, unless a call that takes the key will not run the tool.
 //
-// A call that ends before its lease needs renewing costs a timer and no goroutine.
+// A call that ends before its lease needs renewing costs a timer and no
+// goroutine.
 type renewal struct {
 	c      *call
 	ctx    context.Context

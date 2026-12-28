@@ -49,9 +49,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 	result      BLOB
 );`
 
-// One claim in sweepEvery looks for expired rows among the next sweepRows, and starts
-// over at the end of the table. An index on forget_at would find them at once, but
-// every call would have to keep it up to date, twice.
+// One claim in sweepEvery deletes the expired rows among the next sweepRows. An
+// index on forget_at would find them at once, but cost every call two updates.
 const (
 	sweepEvery = 32
 	sweepRows  = 128
@@ -216,8 +215,7 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 	return rec, nil
 }
 
-// claim takes the key if it may, inside a transaction that holds the write
-// lock.
+// claim takes the key if it may. tx has to hold the write lock.
 func (s *Store) claim(ctx context.Context, tx *sql.Tx, key []byte, fingerprint string, now time.Time, lease, keep time.Duration) (idempotency.Record, error) {
 	rec := idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: rand.Text(), Now: now}
 	insert := func() (free bool, err error) {
@@ -304,7 +302,7 @@ func (s *Store) peekTx(ctx context.Context, tx *sql.Tx, key []byte, now time.Tim
 	return scan(tx.StmtContext(ctx, s.stmts[peekSQL]).QueryRowContext(ctx, key, now.UnixMicro()), now)
 }
 
-// scan reads the stored state of a key from the answer to peekSQL.
+// scan reads the answer to peekSQL.
 func scan(row *sql.Row, now time.Time) (rec idempotency.Record, err error) {
 	var (
 		done  bool

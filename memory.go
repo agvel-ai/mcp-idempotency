@@ -64,7 +64,6 @@ func (s *MemoryStore) Len() int {
 	return len(s.records)
 }
 
-// expireLocked drops records whose time is up.
 func (s *MemoryStore) expireLocked(now time.Time) {
 	for len(s.exp) > 0 && !now.Before(s.exp[0].forget) {
 		s.dropLocked(s.exp[0])

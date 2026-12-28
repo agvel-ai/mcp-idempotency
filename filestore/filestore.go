@@ -1,17 +1,16 @@
 //go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
-// Package filestore is an [idempotency.Store] in plain files, for a server that is
-// a single process. Keys survive a crash or a restart of the server, and it needs
-// no database.
+// Package filestore is an [idempotency.Store] in plain files, for a server that is a
+// single process. Keys survive a crash or a restart of the server, and it needs no
+// database.
 //
-// Every change goes to the end of a log, and calls that wait for the disk at the
-// same moment share one write and one sync. Keys are also kept in memory, without
-// their results.
+// Every change goes to the end of a log, and calls that wait for the disk at the same
+// moment share one write and one sync. Keys are also kept in memory, without their
+// results.
 //
-// Only one process at a time can open the store, so a new version of a server has
-// to wait for the old one to stop. For several processes, or for
-// [idempotency.Transactional] tools, there are the sqlitestore and postgresstore
-// packages.
+// Only one process at a time can open the store, so a new version of a server has to
+// wait for the old one to stop. For several processes, or for
+// [idempotency.Transactional] tools, see the sqlitestore and postgresstore packages.
 package filestore
 
 import (
@@ -202,9 +201,8 @@ func (s *Store) acquire(key, fingerprint string, lease, keep time.Duration) (rec
 	return rec, nil
 }
 
-// report returns what r, a copy of a record, says about a key, once it is sure to
-// last: whoever changed it may still be waiting for the disk. The caller must not
-// hold s.mu.
+// report returns what r, a copy of a record, says about a key, once it is sure to last:
+// whoever changed it may still be waiting for the disk. The caller must not hold s.mu.
 func (s *Store) report(r record, state idempotency.State) (idempotency.Record, error) {
 	if err := s.wait(r.block); err != nil {
 		return idempotency.Record{}, err
@@ -236,8 +234,8 @@ func (s *Store) wait(block uint64) error {
 	return nil
 }
 
-// change calls do with the record of key if token holds it, and returns once the
-// block that do returns is on disk.
+// change calls do with the record of key if token holds it, and waits for the block
+// that do returns.
 func (s *Store) change(op, key, token string, do func(*record) (block uint64)) error {
 	if err := s.disk.Failed(); err != nil {
 		return wrap(op, err)

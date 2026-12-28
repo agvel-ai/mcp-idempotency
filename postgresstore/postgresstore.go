@@ -1,16 +1,15 @@
 // Package postgresstore is an [idempotency.Store] in PostgreSQL, for servers on
-// any number of machines.
+// any number of machines. An [idempotency.Transactional] tool that keeps its
+// data in the same database acts exactly once, wherever a server dies.
 //
-// It is also an [idempotency.TxStore]: an [idempotency.Transactional] tool that
-// keeps its data in the same database acts exactly once, wherever a server
-// dies.
+// It uses database/sql and brings no driver. With pgx, open the database
+// through github.com/jackc/pgx/v5/stdlib; stdlib.OpenDBFromPool shares a pgx
+// pool.
 //
-// It uses database/sql and brings no driver. With pgx, open the database through
-// github.com/jackc/pgx/v5/stdlib; stdlib.OpenDBFromPool shares a pgx pool.
-//
-// The records are as durable as the database makes them. With synchronous_commit
-// off, or after a failover to a replica that lagged behind, a record can be lost
-// after its call ran, and a retry then runs the call again.
+// The records are as durable as the database makes them. With
+// synchronous_commit off, or after a failover to a replica that lagged behind,
+// a record can be lost after its call ran, and a retry then runs the call
+// again.
 //
 // Leases and expiry go by the database's clock, so the servers' clocks do not
 // matter. A connection pooler in transaction mode works: nothing is kept in the
@@ -38,9 +37,9 @@ import (
 const DefaultTable = "mcp_idempotency_keys"
 
 // One call in sweepEvery deletes the expired rows on sweepPages pages of the
-// table. An index on forget_at would find them faster, but then every call would
-// pay to keep it. 32 calls fill 16 pages at most, since PostgreSQL stores a large
-// result elsewhere, so the sweeps go round faster than the table grows.
+// table, which is faster than 32 calls can fill pages: 16 at most, as
+// PostgreSQL stores a large result elsewhere. An index on forget_at would cost
+// every call an update.
 const (
 	sweepEvery = 32
 	sweepPages = 64
@@ -82,7 +81,6 @@ func New(db *sql.DB, opts Options) (*Store, error) {
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,49}(\.[A-Za-z_][A-Za-z0-9_]{0,49})?$`)
 
-// quote returns the quoted table name.
 func quote(name string) (string, error) {
 	if name == "" {
 		name = DefaultTable
@@ -102,8 +100,8 @@ func Schema(opts Options) (string, error) {
 	}
 	// The key is bytea because it holds bytes a client chose, and text cannot
 	// hold a zero byte. Every claim inserts a new row, whose identity number is
-	// the fence. Each row is updated once or more, and with room on its page and
-	// no index on what changes, that costs no index write.
+	// the fence. Updates write no index: they change no indexed column and have
+	// room on the page.
 	return `CREATE TABLE IF NOT EXISTS ` + table + ` (
 	key         bytea       PRIMARY KEY,
 	fence       bigint      GENERATED ALWAYS AS IDENTITY,
@@ -127,8 +125,7 @@ func (s *Store) lockID(key string) int64 {
 
 var readCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 
-// after is an SQL expression for the database's time plus a number of
-// microseconds.
+// after is an SQL expression for the database's time plus some microseconds.
 func after(param string) string {
 	return `clock_timestamp() + ` + param + `::bigint * interval '1 microsecond'`
 }

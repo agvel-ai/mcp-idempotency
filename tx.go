@@ -10,8 +10,8 @@ import (
 )
 
 // TxFromContext returns the transaction a [Transactional] tool must do all its
-// writes in. [Dedupe] ends it: the tool must neither commit it nor roll it
-// back. It is nil for any other tool.
+// writes in, or nil for any other tool. The tool must neither commit it nor
+// roll it back: [Dedupe] does.
 //
 // The tool has half of [DedupeOptions.Lease] to finish; then its context ends,
 // because an open transaction holds up others. If a statement fails, the tool
