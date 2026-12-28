@@ -1,17 +1,17 @@
-| policy  | handler   | crash point    | effects | retry is told |
-| unknown | naive     | before-acquire | 1 | executed |
-| unknown | naive     | after-acquire  | 0 | outcome unknown |
-| unknown | naive     | after-effect   | 1 | outcome unknown |
-| unknown | naive     | after-complete | 1 | replayed |
-| unknown | key-aware | before-acquire | 1 | executed |
-| unknown | key-aware | after-acquire  | 0 | outcome unknown |
-| unknown | key-aware | after-effect   | 1 | outcome unknown |
-| unknown | key-aware | after-complete | 1 | replayed |
-| rerun   | naive     | before-acquire | 1 | executed |
-| rerun   | naive     | after-acquire  | 1 | executed |
-| rerun   | naive     | after-effect   | 2 | executed |
-| rerun   | naive     | after-complete | 1 | replayed |
-| rerun   | key-aware | before-acquire | 1 | executed |
-| rerun   | key-aware | after-acquire  | 1 | executed |
-| rerun   | key-aware | after-effect   | 1 | executed |
-| rerun   | key-aware | after-complete | 1 | replayed |
+| effect     | handler   | crash point    | effects | retry is told |
+| one-shot   | naive     | before-acquire | 1 | executed |
+| one-shot   | naive     | after-acquire  | 0 | outcome unknown |
+| one-shot   | naive     | after-effect   | 1 | outcome unknown |
+| one-shot   | naive     | after-complete | 1 | replayed |
+| one-shot   | key-aware | before-acquire | 1 | executed |
+| one-shot   | key-aware | after-acquire  | 0 | outcome unknown |
+| one-shot   | key-aware | after-effect   | 1 | outcome unknown |
+| one-shot   | key-aware | after-complete | 1 | replayed |
+| repeatable | naive     | before-acquire | 1 | executed |
+| repeatable | naive     | after-acquire  | 1 | executed |
+| repeatable | naive     | after-effect   | 2 | executed |
+| repeatable | naive     | after-complete | 1 | replayed |
+| repeatable | key-aware | before-acquire | 1 | executed |
+| repeatable | key-aware | after-acquire  | 1 | executed |
+| repeatable | key-aware | after-effect   | 1 | executed |
+| repeatable | key-aware | after-complete | 1 | replayed |

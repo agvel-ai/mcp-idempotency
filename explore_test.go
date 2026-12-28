@@ -397,7 +397,7 @@ func (x *exploration) broken() string {
 	}
 }
 
-// EXPLORE=full allows more faults and stalls per order: about half a million
+// EXPLORE=full allows more faults and stalls per order: about a million
 // orders instead of tens of thousands.
 func TestEveryInterleaving(t *testing.T) {
 	full := os.Getenv("EXPLORE") == "full"

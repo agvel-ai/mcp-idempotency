@@ -1,10 +1,26 @@
-BenchmarkCall/read/plain-12         	    2000	     43215 ns/op	   31538 B/op	     324 allocs/op
-BenchmarkCall/read/retry-12         	    2000	     43066 ns/op	   31392 B/op	     323 allocs/op
-BenchmarkCall/write/plain-12        	    2000	     46898 ns/op	   33095 B/op	     367 allocs/op
-BenchmarkCall/write/retry+dedupe-12 	    2000	     59797 ns/op	   40687 B/op	     474 allocs/op
-BenchmarkReplay-12                  	    2000	     39731 ns/op	   31539 B/op	     302 allocs/op
-BenchmarkFingerprint/note=0B-12     	    2000	      2011 ns/op	    1911 B/op	      48 allocs/op
-BenchmarkFingerprint/note=1024B-12  	    2000	      5553 ns/op	    9222 B/op	      55 allocs/op
-BenchmarkFingerprint/note=16384B-12 	    2000	     54251 ns/op	  122569 B/op	      60 allocs/op
-BenchmarkMemoryStore-12             	    2000	       781.7 ns/op	     834 B/op	       7 allocs/op
-BenchmarkStore-12    	    2000	   8128963 ns/op
+goos: darwin
+goarch: arm64
+pkg: github.com/ashwingopalsamy/mcp-idempotency
+cpu: Apple M4 Pro
+BenchmarkCall/read/plain-12         	    2000	     44091 ns/op	   31535 B/op	     324 allocs/op
+BenchmarkCall/read/retry-12         	    2000	     43487 ns/op	   31415 B/op	     323 allocs/op
+BenchmarkCall/write/plain-12        	    2000	     47162 ns/op	   33080 B/op	     367 allocs/op
+BenchmarkCall/write/retry+dedupe-12 	    2000	     60531 ns/op	   40893 B/op	     479 allocs/op
+BenchmarkReplay-12                  	    2000	     40134 ns/op	   31561 B/op	     302 allocs/op
+BenchmarkFingerprint/note=0B-12     	    2000	      2061 ns/op	    1914 B/op	      48 allocs/op
+BenchmarkFingerprint/note=1024B-12  	    2000	      5938 ns/op	    9194 B/op	      55 allocs/op
+BenchmarkFingerprint/note=16384B-12 	    2000	     55839 ns/op	  122283 B/op	      60 allocs/op
+BenchmarkMemoryStore-12             	    2000	       945.6 ns/op	     850 B/op	       7 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/ashwingopalsamy/mcp-idempotency/sqlitestore
+cpu: Apple M4 Pro
+BenchmarkStore-12    	    2000	   8178985 ns/op
+PASS
+
+On a GitHub ubuntu-24.04 runner, 2 cores, PostgreSQL 18 on the same machine:
+cpu: INTEL(R) XEON(R) PLATINUM 8573C
+postgresstore BenchmarkStore/AcquireComplete-2         	    1690	   1420334 ns/op
+postgresstore BenchmarkStore/BeginCommit-2             	    1701	   1492201 ns/op
+sqlitestore BenchmarkStore-2   	    2206	   1175807 ns/op

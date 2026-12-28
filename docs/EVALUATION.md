@@ -132,26 +132,46 @@ Without the library the same kill after the effect makes each tool act twice
 `TestRandomKills` keeps killing and restarting both servers at random moments while 12
 callers make 60 calls to each tool ([raw](results/kills.txt)):
 
-@@KILLTABLE@@
+| tool | calls | succeeded | outcome unknown | acted twice, or a false answer |
+|---|---:|---:|---:|---:|
+| `Transactional` | 240 | 240 | 0 | 0 |
+| `Repeatable`, provider acts once per key | 240 | 240 | 0 | 0 |
+| `OneShot`, `Check` asks the provider | 240 | 240 | 0 | 0 |
+| `OneShot` | 240 | 227 | 13 | 0 |
+
+That is four runs: SQLite twice, PostgreSQL 14 and PostgreSQL 18, with 152 servers
+killed.
 
 ### Every order of steps
 
 `TestEveryInterleaving` treats each call to the store and each act of the tool as one
 step. It runs the attempts in every order those steps can take. At each step an
-attempt may also die, stall past its lease, or lose the answer to its commit, up to
-the limits in the test. A last retry follows. After each order it checks that the
-call acted at most once, that nobody was told "executed" or "replayed" without an
-effect, that nobody was told "not started" after acting, and that the last retry
-gets a final answer ([raw](results/orders.txt)):
+attempt may also die, stall past its lease, fail after acting, be refused, lose its
+caller or lose the answer to its commit, up to the limits in the table. A last retry
+follows. After each order it checks that the call acted at most once, that nobody was
+told "executed" or "replayed" without an effect, that nobody was told "not started" or
+"released" after acting, and that the last retry gets a final answer
+([raw](results/orders.txt)):
 
-@@ORDERTABLE@@
+| tool | attempts before the last retry | most faults | most stalls | orders | last retry: success | last retry: outcome unknown |
+|---|---:|---:|---:|---:|---:|---:|
+| `OneShot` | 2 | 2 | 1 | 202,824 | 72,352 | 130,472 |
+| `OneShot` with a `Check` | 2 | 2 | 1 | 336,186 | 336,186 | 0 |
+| `Repeatable` | 2 | 1 | 1 | 92,184 | 92,184 | 0 |
+| `Transactional` | 2 | 3 | 2 | 287,160 | 287,160 | 0 |
+| `OneShot` | 3 | 1 | 0 | 4,992 | 3,468 | 1,524 |
+| `OneShot` with a `Check` | 3 | 1 | 0 | 6,858 | 6,858 | 0 |
+| `Repeatable` | 3 | 1 | 0 | 7,464 | 7,464 | 0 |
+| `Transactional` | 3 | 1 | 1 | 77,832 | 77,832 | 0 |
+
+That is 1,015,500 orders. None acted twice or gave a false answer.
 
 This covers the middleware's logic, not the databases: `storetest` and the killed
 servers do that.
 
 ### Would the tests notice?
 
-`internal/mutate` breaks @@MUTANTS@@ guarantees one at a time, for example by letting
+`internal/mutate` breaks 49 guarantees one at a time, for example by letting
 a stale holder finish or by committing a failed tool's writes, and runs the tests
 that should fail. All of them do ([list](results/mutations.md)).
 
@@ -173,17 +193,17 @@ two tenants using the same key; **g** two intended, identical calls.
 |---|---|---|---|---|---|---|---|---|
 | no retry | 165 false fail, 109 failed | 1000 dup | 300 false fail | 104 false fail | 104 false fail | clean | clean | clean |
 | blind retry | 222 dup | 1000 dup | 413 dup | 120 dup | 120 dup | clean | clean | clean |
-| mcp-resile (retry policy on writes) | 206 dup, 16 false fail | 1000 dup | 383 dup, 21 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
+| mcp-resile (retry policy on writes) | 202 dup, 19 false fail, 3 failed | 1000 dup | 364 dup, 34 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
 | **mcp-idempotency** (Scope by tenant, defaults) | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | clean | clean |
-| mcp-idempotency, `Repeatable` with a tool that is not | clean | clean | 300 unknown | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
+| mcp-idempotency, `Repeatable` with a tool that is not | clean | clean | 413 dup | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, SingleTenant on a shared server | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | 1000 wrong | clean |
-| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 335 unknown | 102 unknown | 102 unknown | 1000 refused | clean | clean |
+| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 305 unknown | 103 unknown | 102 unknown | 1000 refused | clean | clean |
 | ogdevhq/mcp-retry-safe | clean | clean | 413 dup | 120 dup | 111 dup | 1000 refused | clean | clean |
-| tripl3tr3s, safest settings + keyed resend | clean | clean | 299 unknown, 1 false fail | 120 dup | 99 unknown | 1000 refused | clean | clean |
-| tripl3tr3s defaults + keyed resend | clean | clean | 413 dup | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| tripl3tr3s, safest settings + keyed resend | clean | clean | 1 false fail, 299 unknown | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| tripl3tr3s defaults + keyed resend | clean | clean | 411 dup, 2 false fail | 120 dup | 99 unknown | 1000 refused | clean | clean |
 | krish-shahh/mcp-idempotent + blind client | clean | clean | 300 false fail | 120 dup | 99 unknown | 1000 wrong | 1000 wrong | 1000 wrong |
-| oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 413 dup | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
-| finemcp cache + blind client | clean | clean | 413 dup | 120 dup | 120 dup | clean | clean | 1000 wrong |
+| oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 412 dup, 1 false fail | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
+| finemcp cache + blind client | clean | clean | 410 dup, 1 false fail | 120 dup | 120 dup | clean | clean | 1000 wrong |
 
 Two projects are close enough to compare feature by feature; the README has that
 table. mcp-retry-safe is modelled above. [mcp-once](https://github.com/AmirK-S/mcp-once)
@@ -265,17 +285,38 @@ A second review attacked the library again once it had `sqlitestore`.
 | a `MemoryStore` made without `NewMemoryStore` panicked | the zero value works | `TestMemoryStoreZeroValue` |
 | `Fingerprint` ignored text after the JSON value | refused | `TestTrailingData` |
 
+A third review attacked the library again once it had effects, transactions and
+PostgreSQL, and then attacked the fixes.
+
+| break | now | test |
+|---|---|---|
+| a `Transactional` success that `Cache` declined was rolled back and called "executed" | committed; a retry gets `-32065` | `TestTransactionalTool` |
+| a call stalled after it took its key and before its tool ran; a `Check` rightly found nothing, the retry ran, and then the stalled call ran too | the lease is renewed right before the tool, or the call gives up | `TestStallBeforeTool`, `TestEveryInterleaving` |
+| while the store was out of reach, a handler went on past its lease | cancelled when the lease must have ended | `TestStoreOutageCancelsHandler` |
+| after `TTL` was raised, old keys were good again | `MaxKeyAge` | `TestOldKeyIsNotRunAgain` |
+| settling an outcome by hand could shorten how long the key was remembered | the record keeps its time | `storetest` |
+| PostgreSQL committed a claim but the answer was lost: the key stayed held by nobody | the store finds out, for up to 5 seconds | `TestLostAnswerToCommit` |
+| a flow that asks for input, started over after a later round had vanished, was told "in progress" for the whole `TTL` | the new call takes the round over | `TestInputFlowStartedOver` |
+| a tool that committed its transaction itself and then failed was reported as rolled back | outcome unknown | `TestTransactionalTool`, `storetest` |
+| a result that said "nothing done, try again" was marked "executed" | marked `released` | `TestEveryInterleaving` |
+| the second run of a `Repeatable` tool said "nothing done", which freed the key although the first run had acted | the key stays taken | `TestPartialFailure` |
+| the store failed just before the tool ran: the key was kept for a call that never ran | the key is given back | `TestStoreFailsBeforeTool` |
+
+One finding is documented instead of fixed: if you change a tool's effect, calls that
+vanished before are treated by the new one.
+
 ## Caveats
 
 - Rival rows are models of their policies, not runs of their code.
 - All tables but those of the killed servers use the SDK's in-memory transport on one
-  machine, so there is no real network latency, and the slow-handler and rival tables depend on timing
-  as well as on seeds.
+  machine, so there is no real network latency. The slow-handler and rival tables
+  depend on timing as well as on seeds.
 - The volumes are small (1,000 to 5,000 calls per row). They show which
   failures a policy allows, not how often they happen in production.
 - Times in `rivalbench` are scaled 1:100 so the run takes minutes. Disk writes
   are not scaled, so the SQLite row waits for its disk 100 times longer,
-  relative to its timeouts, than a real server would.
+  relative to its timeouts, than a real server would. While another program kept
+  the machine busy, 84 of its 2,000 calls in scenario b ended as outcome unknown.
 - Killing a server was tested. Cutting the power was not, and neither was failing over
   a PostgreSQL cluster.
 
@@ -290,5 +331,5 @@ go test -run TestCrashPoints -v .
 go run ./cmd/faultbench -orders 1000 -seeds 5
 go run ./cmd/faultbench -orders 600 -seeds 3 -drop 0 -lose 0 -slow 20ms -timeout 10ms
 go run ./cmd/rivalbench -seeds 5 -n 200
-go test -run '^$' -bench . . ./sqlitestore ./postgresstore
+go test -run '^$' -bench . -benchtime 2000x . ./sqlitestore ./postgresstore
 ```

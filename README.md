@@ -111,11 +111,14 @@ library the tool acts twice. With it:
 | `OneShot` with a `Check` | 1 effect, success | 1 effect, success | 1 effect, success |
 | `OneShot` | 1 effect, success | 0 effects, outcome unknown | 1 effect, outcome unknown |
 
-@@RANDOM@@
+Killing and restarting servers at random, 152 times during 960 calls, gave no
+second effect and no false answer. The first three tools succeeded every time. Of
+the 240 calls to the `OneShot` tool, 13 ended as outcome unknown.
 
 **Every order of steps.** Another test runs two or three attempts at one call in
 every order their steps can take, with crashes, stalls and lost commits in
-between: @@ORDERS@@ orders, none with a second effect or a false answer.
+between: 1,015,500 orders, none with a second effect or a false answer.
+49 deliberate breaks of the library check that these tests would notice.
 
 The comparison with six other MCP retry and dedupe tools runs **models** of
 them: small Go versions of each policy, written from its source. Their own code
@@ -124,7 +127,10 @@ or honest in every scenario. One rival
 ([tripl3tr3s/mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency))
 comes close with four non-default settings and a durable store.
 
-@@OVERHEAD@@
+**Cost of a deduplicated write.** 13 microseconds with `NewMemoryStore` and 8
+milliseconds with `sqlitestore`, on an Apple M4 Pro. On a GitHub runner with
+PostgreSQL on the same machine, `postgresstore` took 1.4 milliseconds and
+`sqlitestore` 1.2. A read-only call costs nothing measurable.
 
 ## Usage
 
@@ -252,9 +258,10 @@ grant that trust. Waits use capped exponential backoff with full jitter and
 honour the server's `retryAfterMs` hint.
 
 Keys are made with `NewKey` for each call unless the caller sets one.
-`StepKey(run, step)` gives a stable key for one step of a run, so a restarted agent sends the same key for
-the same step, and two intended identical calls in different steps stay two
-calls. Keys are not derived from arguments, which would merge such calls.
+`StepKey(run, step)` gives a stable key for one step of a run, so a restarted
+agent sends the same key for the same step, and two intended identical calls in
+different steps stay two calls. Keys are not derived from arguments, which would
+merge such calls.
 
 ## What the server does with a key
 
