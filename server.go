@@ -548,6 +548,11 @@ func (c *call) renew(ctx context.Context, token string, cancelHandler context.Ca
 					}
 					return
 				}
+				select {
+				case <-quit: // before the next tick, which may be due already
+					return
+				default:
+				}
 			}
 		}
 	}()

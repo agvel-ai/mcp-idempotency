@@ -35,3 +35,7 @@ jobs:
           go-version: ${{ matrix.go }}
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - run: go test -count=1 -run TestEveryInterleaving -v .
+        env:
+          EXPLORE: full
+      - run: go test -count=1 -run 'Kill|Contract' -v ./internal/killtest
