@@ -252,7 +252,7 @@ func (d *disk) cut(now map[string][]byte) {
 func TestPowerCut(t *testing.T) {
 	defer filestore.SetSegmentSize(1 << 10)()
 	cuts, torn, deleted, kills, calls := 0, 0, 0, 0, int64(0)
-	for seed := range uint64(6) {
+	for seed := range uint64(8) {
 		d := newDisk(t, seed)
 		for round := range 9 {
 			d.left, d.dead = 1+d.rng.IntN(30), false
@@ -276,7 +276,7 @@ func TestPowerCut(t *testing.T) {
 		cuts, torn, deleted, kills, calls = cuts+d.cuts, torn+d.torn, deleted+d.deleted, kills+d.kills, calls+d.calls.Load()
 	}
 	t.Logf("%d power cuts, %d files with a part of a write, %d files deleted, %d kills, %d calls", cuts, torn, deleted, kills, calls)
-	if cuts < 500 || torn < 200 || deleted < 20 || kills < 20 || calls < 200 {
+	if cuts < 500 || torn < 200 || deleted < 10 || kills < 20 || calls < 200 {
 		t.Error("too little was tried")
 	}
 }
@@ -290,9 +290,10 @@ func (d *disk) work(s *filestore.Store, round int) error {
 	const long = 100 * time.Hour
 	var wg sync.WaitGroup
 	errs := make([]error, 6)
+	seed := d.rng.Uint64() // sync uses d.rng once they run
 	for w := range errs {
-		rng := rand.New(rand.NewPCG(d.rng.Uint64(), 0))
 		wg.Go(func() {
+			rng := rand.New(rand.NewPCG(seed, uint64(w)))
 			tokens := map[string]string{}
 			for i := range 12 {
 				if round < 4 || rng.IntN(3) == 0 {

@@ -60,5 +60,5 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go }}
-      - run: go test -run '^$' -bench . -benchtime 2s ./postgresstore ./sqlitestore
+      - run: go test -run '^$' -bench . -benchtime 2s ./postgresstore ./sqlitestore ./filestore
       - run: go run ./internal/mutate
