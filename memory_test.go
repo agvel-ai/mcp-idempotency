@@ -2,17 +2,12 @@ package idempotency
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func (s *MemoryStore) setClock(now func() time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.clock = now
-}
 
 func TestMemoryStoreZeroValue(t *testing.T) {
 	s := &MemoryStore{MaxEntries: 1}
@@ -124,4 +119,45 @@ func TestMemoryStoreOneWinner(t *testing.T) {
 	if won.Load() != 1 {
 		t.Fatalf("%d winners", won.Load())
 	}
+}
+
+func TestRT_LapsedLeasesNeverSwept(t *testing.T) {
+	s := NewMemoryStore()
+	now := time.Now()
+	s.setClock(func() time.Time { return now })
+	for i := range 10000 {
+		s.Acquire(t.Context(), fmt.Sprint("k", i), "fp", time.Second, time.Hour) // holder dies / Complete fails
+	}
+	now = now.Add(30 * 24 * time.Hour)
+	s.Acquire(t.Context(), "trigger-sweep", "fp", time.Second, time.Hour)
+	if n := s.Len(); n > 1 {
+		t.Fatalf("%d dead-holder records still held 30 days later", n)
+	}
+}
+
+func TestRT_CompleteAfterLapseDropsResult(t *testing.T) {
+	s := NewMemoryStore()
+	now := time.Now()
+	s.setClock(func() time.Time { return now })
+	rec, _ := s.Acquire(t.Context(), "k", "fp", time.Second, time.Hour)
+	now = now.Add(time.Second) // exactly at the boundary, no contender
+	err := s.Complete(t.Context(), "k", rec.Token, []byte(`{}`), time.Hour)
+	if err != nil {
+		t.Fatalf("uncontended holder refused at lease boundary: %v", err)
+	}
+}
+
+func BenchmarkMemoryStore(b *testing.B) {
+	s := NewMemoryStore()
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			k := fmt.Sprintf("k%p-%d", pb, i)
+			i++
+			r, _ := s.Acquire(ctx, k, "fp", time.Minute, time.Hour)
+			s.Complete(ctx, k, r.Token, []byte(`{}`), time.Minute)
+		}
+	})
 }

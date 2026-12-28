@@ -49,7 +49,8 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 | `store.go`, `memory.go`, `storetest/` | the `Store` and `TxStore` interfaces, `MemoryStore`, the conformance suite |
 | `postgresstore/`, `sqlitestore/`, `filestore/` | the durable stores |
 | `internal/jcs`, `internal/onesync`, `internal/sqltx` | canonical JSON, shared disk syncs, shared SQL transactions |
-| `internal/killtest`, `internal/mutate`, `explore_test.go` | real kills, deliberate breaks, every order of steps |
+| `internal/killtest`, `internal/mutate` | real kills, deliberate breaks |
+| `x_test.go`, `helper_test.go` | the tests of `x.go`, what several test files of a package share |
 | `docs/REFERENCE.md` | handlers, client and server behaviour, the wire contract |
 | `docs/EVALUATION.md`, `docs/results/` | what has been measured, and the raw output |
 | `skills/mcp-idempotency/` | the skill for people who use the library |
@@ -66,6 +67,8 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 ## Changes
 
+- The tests of `x.go` go in `x_test.go`, and what several of them share in
+  `helper_test.go`. Add no other test files.
 - A behaviour change comes with a test that fails without it. A new guarantee
   also gets a mutant in `internal/mutate`.
 - Numbers in `README.md` and `docs/EVALUATION.md` come from runs saved in

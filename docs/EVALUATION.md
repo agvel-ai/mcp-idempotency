@@ -25,7 +25,7 @@ Each instrument is aimed at a different way to be wrong.
 | `TestEveryInterleaving` | the real middleware on a simulated store and clock, with two or three attempts at one call | whether any order of their steps, crashes and stalls acts twice or gives a false answer |
 | `internal/mutate` | the test suite, on versions of the library with one guarantee broken on purpose | whether the tests would notice |
 | `TestCrashPoints` | the real library, with the first attempt's process simulated as dead at each point of a call's life | what a retry does after a crash, per kind of tool |
-| `regression_test.go` | 22 attacks from an adversarial review of the first version | that each break stays fixed, or is an accepted, documented limit |
+| `TestRT_*` | 22 attacks from an adversarial review of the first version | that each break stays fixed, or is an accepted, documented limit |
 | tests named in the second review below | the breaks a second review found | that each stays fixed |
 | `storetest` | any `Store` or `TxStore`: memory, files, SQLite, PostgreSQL 14 and 18 | the store rules the middleware relies on |
 | `cmd/rivalbench` | the real library beside Go models of six other tools | how the policies compare on the same faults |
@@ -354,7 +354,7 @@ call out while its request is still travelling lets the tool act twice.
 ## Adversarial review
 
 A separate review attacked the first version and wrote a failing test for each
-break it found. All 22 are kept in `regression_test.go`.
+break it found. All 22 are kept, as the tests named `TestRT_*`.
 
 | # | break in the first version | now |
 |---:|---|---|

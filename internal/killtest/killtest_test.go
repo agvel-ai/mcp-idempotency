@@ -1,318 +1,44 @@
+// Package killtest kills real MCP servers in the middle of tool calls and
+// counts what their tools did. It has only tests.
+//
+// The client is a real one too, on HTTP, behind a load balancer that sends it to
+// a second server on the same store once the first is gone. A filestore has one
+// process at a time, so there the second server starts when the first is gone.
 package killtest
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"math/rand/v2"
-	"net/http"
-	"net/http/httptest"
-	"net/http/httputil"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/agvel-ai/mcp-idempotency"
 	"github.com/agvel-ai/mcp-idempotency/internal/jcs"
-	"github.com/agvel-ai/mcp-idempotency/postgresstore"
-	"github.com/agvel-ai/mcp-idempotency/sqlitestore"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// world is everything outside the servers: the provider and the database.
-type world struct {
-	cfg      serverConfig
-	db       *sql.DB
-	mu       sync.Mutex
-	acts     map[string]int  // order -> times the provider acted
-	keys     map[string]bool // keys the provider has seen
-	provider *httptest.Server
-}
-
-func newWorld(t *testing.T, store string) *world {
-	w := &world{acts: map[string]int{}, keys: map[string]bool{}}
-	w.provider = httptest.NewServer(w)
-	t.Cleanup(w.provider.Close)
-	w.cfg = serverConfig{Store: store, Provider: w.provider.URL}
-	switch store {
-	case "file":
-		w.cfg.DSN = filepath.Join(t.TempDir(), "keys")
-	case "sqlite":
-		w.cfg.DSN = filepath.Join(t.TempDir(), "keys.db")
-		s, err := sqlitestore.Open(w.cfg.DSN)
-		if err != nil {
-			t.Fatal(err)
+func TestMain(m *testing.M) {
+	if raw := os.Getenv(serverEnv); raw != "" {
+		var cfg serverConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			panic(err)
 		}
-		t.Cleanup(func() { s.Close() })
-		w.db = s.DB()
-		w.exec(t, `CREATE TABLE transfers (order_id TEXT)`)
-	case "postgres":
-		w.cfg.DSN = os.Getenv("IDEMPOTENCY_TEST_POSTGRES")
-		if w.cfg.DSN == "" {
-			t.Skip("IDEMPOTENCY_TEST_POSTGRES is not set")
+		if err := serve(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "server:", err)
+			os.Exit(1)
 		}
-		w.cfg.Table = fmt.Sprintf("kill_%d_%d", os.Getpid(), rand.Uint32())
-		db, err := sql.Open("pgx", w.cfg.DSN)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		w.db = db
-		schema, err := postgresstore.Schema(postgresstore.Options{Table: w.cfg.Table})
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.exec(t, schema)
-		w.exec(t, `CREATE TABLE `+w.cfg.Table+`_transfers (order_id text)`)
-		t.Cleanup(func() { w.exec(t, `DROP TABLE `+w.cfg.Table+`, `+w.cfg.Table+`_transfers`) })
-	}
-	return w
-}
-
-func (w *world) exec(t *testing.T, stmt string) {
-	t.Helper()
-	if _, err := w.db.Exec(stmt); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// ServeHTTP is the provider.
-func (w *world) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	key, order := r.FormValue("key"), r.FormValue("order")
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	switch r.URL.Path {
-	case "/charge":
-		if key != "" && w.keys[key] {
-			return // acts once per key
-		}
-		fallthrough
-	case "/mail":
-		w.keys[key] = true
-		w.acts[order]++
-	case "/sent":
-		n := 0
-		if w.keys[key] {
-			n = 1
-		}
-		fmt.Fprintln(rw, n)
-	}
-}
-
-// effects returns how often a tool acted on an order.
-func (w *world) effects(t *testing.T, tool, order string) (n int) {
-	t.Helper()
-	if tool != "transfer" {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return w.acts[order]
-	}
-	table := "transfers"
-	if w.cfg.Table != "" {
-		table = w.cfg.Table + "_transfers"
-	}
-	// Orders are made by the tests.
-	if err := w.db.QueryRow(`SELECT count(*) FROM ` + table + ` WHERE order_id = '` + order + `'`).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
-
-type process struct {
-	cmd   *exec.Cmd
-	addr  string
-	stdin io.Closer
-	done  chan struct{} // closed once the process is gone
-}
-
-func (w *world) start(t testing.TB, change func(*serverConfig)) *process {
-	t.Helper()
-	cfg := w.cfg
-	if change != nil {
-		change(&cfg)
-	}
-	raw, _ := json.Marshal(cfg)
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), serverEnv+"="+string(raw))
-	cmd.Stderr = os.Stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	line, err := bufio.NewReader(out).ReadString('\n')
-	if err != nil {
-		t.Fatalf("server did not start: %v", err)
-	}
-	p := &process{cmd: cmd, addr: strings.TrimSpace(line), stdin: stdin, done: make(chan struct{})}
-	go func() { cmd.Wait(); close(p.done) }()
-	t.Cleanup(p.kill)
-	return p
-}
-
-func (p *process) kill() {
-	p.cmd.Process.Kill() // SIGKILL
-	<-p.done
-}
-
-// behind returns a balancer for a first server and the one that takes over.
-func (w *world) behind(t testing.TB, first *process, change func(*serverConfig)) *balancer {
-	t.Helper()
-	if w.cfg.Store != "file" {
-		return &balancer{servers: []*process{first, w.start(t, change)}}
-	}
-	b := &balancer{servers: []*process{first}}
-	started := make(chan struct{})
-	go func() {
-		defer close(started)
-		select {
-		case <-first.done:
-			b.set(0, w.start(t, change))
-		case <-t.Context().Done():
-		}
-	}()
-	t.Cleanup(func() { <-started })
-	return b
-}
-
-// tools returns those that work with the store.
-func (w *world) tools() []string {
-	if w.db == nil {
-		return []string{"charge", "letter", "mail"}
-	}
-	return []string{"transfer", "charge", "letter", "mail"}
-}
-
-func (p *process) dead() bool {
-	select {
-	case <-p.done:
-		return true
-	default:
-		return false
-	}
-}
-
-// balancer sends requests to the first server that is up, and answers 502
-// for one that died with a request in hand, as load balancers do.
-type balancer struct {
-	mu      sync.Mutex
-	servers []*process
-	next    atomic.Int64
-	spread  bool // round robin instead
-}
-
-func (b *balancer) set(i int, p *process) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.servers[i] = p
-}
-
-// wait returns the server that took over from first.
-func (b *balancer) wait(first *process) *process {
-	<-first.done
-	for {
-		b.mu.Lock()
-		p := b.servers[len(b.servers)-1]
-		b.mu.Unlock()
-		if p != first {
-			return p
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-func (b *balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	b.mu.Lock()
-	var up []*process
-	for _, p := range b.servers {
-		if !p.dead() {
-			up = append(up, p)
-		}
-	}
-	b.mu.Unlock()
-	if len(up) == 0 {
-		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	p := up[0]
-	if b.spread {
-		p = up[int(b.next.Add(1))%len(up)]
-	}
-	(&httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", p.addr
-			pr.Out.Host = p.addr
-		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(http.StatusBadGateway) },
-		ErrorLog:     quiet,
-	}).ServeHTTP(w, r)
-}
-
-// connect returns a session through the balancer, with tools listed.
-func connect(t testing.TB, b *balancer, retry *idempotency.RetryOptions) *mcp.ClientSession {
-	t.Helper()
-	front := httptest.NewServer(b)
-	t.Cleanup(front.Close)
-	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1"}, nil)
-	if retry != nil {
-		client.AddSendingMiddleware(idempotency.Retry(*retry))
-	}
-	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
-		Endpoint: front.URL, DisableStandaloneSSE: true, MaxRetries: -1,
-		HTTPClient: &http.Client{Transport: caller{}},
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cs.Close() })
-	if _, err := cs.ListTools(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	return cs
-}
-
-type caller struct{}
-
-func (caller) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Header.Set("X-Caller", "alice")
-	return http.DefaultTransport.RoundTrip(r)
-}
-
-// patient retries for longer than a lease takes to lapse.
-var patient = idempotency.RetryOptions{MaxAttempts: 30, BaseDelay: 20 * time.Millisecond, MaxDelay: 150 * time.Millisecond}
-
-func params(tool, order, key string) *mcp.CallToolParams {
-	p := &mcp.CallToolParams{Name: tool, Arguments: map[string]any{"id": order}}
-	if key != "" {
-		p.Meta = mcp.Meta{idempotency.MetaKey: key}
-	}
-	return p
-}
-
-func stores(t *testing.T, fn func(t *testing.T, store string)) {
-	for _, s := range []string{"file", "sqlite", "postgres"} {
-		t.Run(s, func(t *testing.T) { t.Parallel(); fn(t, s) })
-	}
+	os.Exit(m.Run())
 }
 
 // TestKilledAtEachPoint kills the first server at each point of a call and lets
@@ -555,5 +281,3 @@ func TestLostResponseContract(t *testing.T) {
 		}
 	})
 }
-
-var quiet = log.New(io.Discard, "", 0)

@@ -4,15 +4,41 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/agvel-ai/mcp-idempotency/faults"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// connectLossy is connect, with the first n responses lost under Retry.
+func (h *harness) connectLossy(t *testing.T, s setup, n int64) *mcp.ClientSession {
+	t.Helper()
+	s.clientMW = append(s.clientMW, loseResponses(1, n))
+	return h.connect(t, s)
+}
+
+// loseResponses is client middleware that lets tools/call attempts first to
+// last, counted from 1, reach the server and then throws their responses away.
+func loseResponses(first, last int64) mcp.Middleware {
+	var seen atomic.Int64
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if method == "tools/call" {
+				if n := seen.Add(1); n >= first && n <= last {
+					return nil, errors.New("connection reset by peer")
+				}
+			}
+			return res, err
+		}
+	}
+}
 
 type recorder struct {
 	mu       sync.Mutex
@@ -29,13 +55,6 @@ func (r *recorder) all() []Attempt {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.attempts)
-}
-
-// connectLossy is connect, with the first n responses lost under Retry.
-func (h *harness) connectLossy(t *testing.T, s setup, n int64) *mcp.ClientSession {
-	t.Helper()
-	s.clientMW = append(s.clientMW, loseResponses(1, n))
-	return h.connect(t, s)
 }
 
 func TestKeyOnWritesNotReads(t *testing.T) {
@@ -488,4 +507,169 @@ func TestLateErrorDoesNotSettleEarlierAttempt(t *testing.T) {
 			t.Errorf("err = %v, want not started", err)
 		}
 	})
+}
+
+func TestRetryWaitsOutInProgress(t *testing.T) {
+	h := newHarness()
+	h.slow = 150 * time.Millisecond
+	opts := RetryOptions{MaxAttempts: 20, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond, Seed: 1}
+	cs := h.connect(t, setup{dedupe: true, dopts: DedupeOptions{InFlightWait: 10 * time.Millisecond}, retry: &opts})
+	ctx := t.Context()
+	done := make(chan error, 1)
+	go func() { _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); done <- err }()
+	time.Sleep(30 * time.Millisecond)
+	res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Meta[MetaStatus] != StatusReplayed {
+		t.Fatalf("status = %v", res.Meta[MetaStatus])
+	}
+	<-done
+	if h.ledger.count("o1") != 1 {
+		t.Fatal("ran twice")
+	}
+}
+
+// After a plain handler error, v0 recorded "unknown" but told the client "failed".
+func TestRT_PlainErrorReportedAsFinalFailure(t *testing.T) {
+	var acted atomic.Int64
+	srv := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "t"}, nil)
+	srv.AddTool(&mcp.Tool{Name: "charge", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			acted.Add(1) // money moved
+			return nil, errors.New("db timeout writing receipt")
+		})
+	srv.AddReceivingMiddleware(Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant}))
+	cs := rtPair(t, srv, Retry(*fast(RetryOptions{})))
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{}})
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("side effect ran %d time(s) but the caller got a plain failure, not OutcomeUnknownError: %T %v", acted.Load(), err, err)
+	}
+}
+
+// v0 called the outcome unknown when the store was down before anything ran.
+func TestRT_StoreDownReportedAsUnknown(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: true, store: failingStore{}, retry: fast(RetryOptions{})})
+	_, err := cs.CallTool(t.Context(), callCharge("o1"))
+	if errors.Is(err, ErrOutcomeUnknown) && h.ledger.count("o1") == 0 {
+		t.Fatalf("nothing could have run (Acquire failed every time) but the caller is told outcome unknown: %v", err)
+	}
+}
+
+func TestRT_AdvertiseWithoutDedupeDoubleCharges(t *testing.T) {
+	h := newHarness()
+	cs := h.connect(t, setup{dedupe: false, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{loseResponses(1, 1)}})
+	_, err := cs.CallTool(t.Context(), callCharge("o1"))
+	if n := h.ledger.count("o1"); n != 1 {
+		t.Fatalf("capability advertised, Dedupe not installed: charged %d times, err=%v", n, err)
+	}
+}
+
+// The v0 client took any result with the status key as proof of Dedupe.
+func TestRT_SpoofedEchoEnablesBlindRetry(t *testing.T) {
+	var runs atomic.Int64
+	srv := mcp.NewServer(&mcp.Implementation{Name: "s", Version: "t"}, nil)
+	srv.AddTool(&mcp.Tool{Name: "charge", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			runs.Add(1)
+			// e.g. a gateway passing an upstream's _meta through, or a hostile server
+			return &mcp.CallToolResult{Meta: mcp.Meta{MetaStatus: "executed"}}, nil
+		})
+	cs := rtPair(t, srv, Retry(*fast(RetryOptions{})), loseResponses(2, 2))
+	cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"o": 1}})
+	runs.Store(0)
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"o": 2}})
+	if runs.Load() != 1 {
+		t.Fatalf("no Dedupe on the server, one echoed _meta made the client resend a write: runs=%d err=%v", runs.Load(), err)
+	}
+}
+
+var lossy = faults.Rates{Drop: 0.1, LoseResponse: 0.25}
+
+// runOrders charges n distinct orders with the given concurrency and
+// returns how many calls failed and how many ended with an unknown outcome.
+func runOrders(t *testing.T, h *harness, s setup, n, workers int) (failed, unknown int) {
+	t.Helper()
+	cs := h.connect(t, s)
+	var f, u atomic.Int64
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				_, err := cs.CallTool(t.Context(), callCharge(fmt.Sprintf("o%d", i)))
+				if err != nil {
+					f.Add(1)
+					if errors.Is(err, ErrOutcomeUnknown) {
+						u.Add(1)
+					}
+				}
+			}
+		})
+	}
+	for i := range n {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return int(f.Load()), int(u.Load())
+}
+
+// Under heavy request and response loss, every order is charged exactly once and
+// every call succeeds.
+func TestExactlyOnceUnderFaults(t *testing.T) {
+	const n = 400
+	h := newHarness()
+	inj := faults.New(lossy, 7)
+	failed, _ := runOrders(t, h, setup{
+		dedupe: true, faults: inj,
+		retry: fast(RetryOptions{MaxAttempts: 12}),
+	}, n, 16)
+	c := inj.Counts()
+	t.Logf("calls %d, dropped %d, lost responses %d", c.Calls, c.Dropped, c.LostResponses)
+	if failed != 0 {
+		t.Fatalf("%d calls failed", failed)
+	}
+	if d := h.ledger.duplicates(); d != 0 {
+		t.Fatalf("%d duplicate charges", d)
+	}
+	if got := h.ledger.orders(); got != n {
+		t.Fatalf("%d orders charged, want %d", got, n)
+	}
+	if c.LostResponses == 0 {
+		t.Fatal("no responses were lost; the test proves nothing")
+	}
+}
+
+// Without server dedupe, a client that retries writes blindly charges twice.
+func TestBlindRetryDuplicates(t *testing.T) {
+	h := newHarness()
+	failed, _ := runOrders(t, h, setup{
+		faults: faults.New(lossy, 7),
+		retry:  fast(RetryOptions{MaxAttempts: 12, Tools: map[string]ToolPolicy{"charge": {Idempotent: true}}}),
+	}, 400, 16)
+	if failed != 0 {
+		t.Fatalf("%d failed", failed)
+	}
+	if h.ledger.duplicates() == 0 {
+		t.Fatal("expected duplicate charges from blind retries")
+	}
+}
+
+// Without server dedupe, Retry refuses to resend writes: no duplicates, but
+// lost responses surface as unknown outcomes the agent must reconcile.
+func TestNoDedupeNoDuplicates(t *testing.T) {
+	h := newHarness()
+	failed, unknown := runOrders(t, h, setup{
+		faults: faults.New(lossy, 7),
+		retry:  fast(RetryOptions{MaxAttempts: 12}),
+	}, 400, 16)
+	if h.ledger.duplicates() != 0 {
+		t.Fatal("duplicates without blind retry")
+	}
+	if unknown == 0 || unknown != failed {
+		t.Fatalf("failed %d, unknown %d", failed, unknown)
+	}
 }

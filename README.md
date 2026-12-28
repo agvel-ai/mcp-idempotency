@@ -41,7 +41,7 @@ session, err := client.Connect(ctx, transport, nil)
 tools, err := session.ListTools(ctx, nil)
 ```
 
-[example_test.go](example_test.go) is a complete program.
+[doc_test.go](doc_test.go) is a complete program.
 
 ## If the server dies in the middle of a call
 

@@ -1,19 +1,19 @@
-package sqlitestore_test
+package sqlitestore
 
 import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/agvel-ai/mcp-idempotency"
-	"github.com/agvel-ai/mcp-idempotency/sqlitestore"
 	"github.com/agvel-ai/mcp-idempotency/storetest"
 )
 
-func openTx(t *testing.T) (*sqlitestore.Store, storetest.Effects) {
-	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
+func openTx(t *testing.T) (*Store, storetest.Effects) {
+	s := openStore(t, filepath.Join(t.TempDir(), "keys.db"))
 	if _, err := s.DB().Exec(`CREATE TABLE effects (id INTEGER PRIMARY KEY, n INTEGER)`); err != nil {
 		t.Fatal(err)
 	}
@@ -64,5 +64,45 @@ func TestInterruptedWriteCannotEscapeTransaction(t *testing.T) {
 	// The guard is off again: other calls can commit.
 	if a, err := s.Acquire(bg, "k", "fp", time.Minute, time.Hour); err != nil || a.State != idempotency.Acquired {
 		t.Fatalf("%+v, %v", a, err)
+	}
+}
+
+// A duplicate that waits for a transaction must not hear of its commit before the
+// disk has it.
+func TestDuplicateOfTransactionWaitsForSync(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "keys.db"))
+	ctx := t.Context()
+	synced := make(chan struct{})
+	var began atomic.Int64
+	s.log.syncFile = func(string) error { began.Add(1); <-synced; return nil }
+	_, tx, err := s.Begin(ctx, "k", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	told := make(chan idempotency.Record, 1)
+	go func() {
+		r, _, err := s.Begin(ctx, "k", "fp", time.Minute, time.Hour)
+		if err != nil {
+			t.Error(err)
+		}
+		told <- r
+	}()
+	time.Sleep(50 * time.Millisecond) // it has found nothing, and waits for its turn
+	committed := make(chan error, 1)
+	go func() { committed <- tx.Commit(ctx, []byte(`{}`)) }()
+	select {
+	case r := <-told:
+		t.Errorf("told %v before the first sync was over", r.State)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if began.Load() == 0 {
+		t.Error("no sync began")
+	}
+	close(synced)
+	if err := <-committed; err != nil {
+		t.Error(err)
+	}
+	if r := <-told; r.State != idempotency.Done {
+		t.Errorf("the duplicate got %+v", r)
 	}
 }
