@@ -20,8 +20,7 @@ type ToolPolicy struct {
 	// key is attached.
 	ReadOnly bool
 	// Idempotent: calling the tool twice with the same arguments has the same
-	// effect as once, so a call of unknown outcome may be retried even if the
-	// server does not deduplicate.
+	// effect as once, so a call of unknown outcome may always be retried.
 	Idempotent bool
 	// NoRetry: never retry this tool, except to wait out a call that the
 	// server reports is still in progress under the same key.
@@ -38,15 +37,13 @@ const (
 	DedupeAuto ServerDedupe = iota
 	// DedupeAssumed treats every server as deduplicating.
 	DedupeAssumed
-	// DedupeNever never counts on the server: a write of unknown outcome is
-	// retried only if the tool is idempotent.
+	// DedupeNever counts on no server to deduplicate.
 	DedupeNever
 )
 
 // RetryOptions configures [Retry]. The zero value is usable.
 type RetryOptions struct {
-	// MaxAttempts is the total number of attempts, the first included.
-	// Default 4.
+	// MaxAttempts counts the first attempt too. Default 4.
 	MaxAttempts int
 	// BaseDelay is the backoff ceiling after the first failure. It doubles per
 	// attempt up to MaxDelay, and the wait is drawn uniformly below it ("full

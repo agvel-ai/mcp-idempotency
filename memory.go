@@ -90,7 +90,6 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease,
 		return Record{State: InFlight, Fingerprint: r.fingerprint}, nil
 	}
 	if r != nil && r.fingerprint != fingerprint {
-		// Only a retry of the same call may take a lapsed key over.
 		return Record{State: Lapsed, Fingerprint: r.fingerprint}, nil
 	}
 	if r == nil {

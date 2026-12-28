@@ -19,8 +19,8 @@ const CapabilityKey = "idempotency"
 
 // ErrLeaseLost is the cause set on a handler's context when another call took
 // its key over, or may have because the store was out of reach for a whole
-// lease. The handler should stop: whatever it does next may be done twice. A
-// resource can refuse a stale holder by itself if it is sent [CallInfo.Fence].
+// lease. The handler should stop: whatever it does next may be done twice. See
+// also [CallInfo.Fence].
 var ErrLeaseLost = errors.New("idempotency: lease lost to another call")
 
 // Effect says how a tool acts on the world, and so what [Dedupe] can promise
@@ -62,11 +62,10 @@ const (
 	Unsure Finding = iota
 	// Happened: the call took effect.
 	Happened
-	// DidNotHappen: the call did not take effect and no longer can. The tool is
-	// run again. Finding nothing at the provider is not enough: the first
-	// call's server may have stalled just before it sent the request, or the
-	// request may be on its way. Wait out the time that can take, or answer
-	// Unsure.
+	// DidNotHappen: the call did not take effect and no longer can, so the tool
+	// is run again. Finding nothing at the provider is not enough: the request
+	// may be on its way, or its server stalled just before it sent it. Wait out
+	// the time that can take, or answer Unsure.
 	DidNotHappen
 )
 
@@ -85,16 +84,15 @@ type DedupeOptions struct {
 	// Covers reports which tools are deduplicated. Only those are marked in
 	// tools/list. Default: every tool.
 	Covers func(tool string) bool
-	// RequireKey reports covered tools that refuse a call without a key,
-	// with an invalid-params error. Default: none.
+	// RequireKey reports covered tools that refuse a call without a key, with an
+	// invalid-params error. Default: none.
 	RequireKey func(tool string) bool
 	// Effects says how each tool acts on the world. Default: [OneShot].
 	Effects map[string]Effect
-	// Check, if set, finds out whether a [OneShot] call that vanished or
-	// failed partway took effect, usually by asking the provider for the
-	// call's key. It runs when a retry arrives. Until it is sure, callers
-	// get [CodeInProgress], so that they ask again. An error counts as
-	// Unsure.
+	// Check, if set, finds out whether a [OneShot] call that vanished or failed
+	// partway took effect, usually by asking the provider for the call's key.
+	// It runs when a retry arrives. While it is unsure or fails, callers get
+	// [CodeInProgress], so that they ask again.
 	Check func(ctx context.Context, req *mcp.CallToolRequest, info CallInfo) (Verdict, error)
 	// RequireTimedKeys refuses a key that does not say when it was made (see
 	// [KeyTime]), or that comes from a clock running ahead of the store's by

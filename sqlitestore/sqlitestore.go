@@ -255,7 +255,6 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key []byte, fingerprint s
 	return rec, err
 }
 
-// sweep deletes the expired rows among the next sweepRows.
 func (s *Store) sweep(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	from := s.swept.Load()
 	var n, to int64

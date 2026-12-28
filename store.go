@@ -56,8 +56,8 @@ type Record struct {
 	// and from Lookup. It grows with every acquisition made through the store,
 	// unless the store loses its data. See [CallInfo.Fence] for its use.
 	Fence uint64
-	// TakenOver, for Acquired, reports that the key was held by a caller whose
-	// lease lapsed before it finished. That caller may have acted.
+	// TakenOver, for Acquired, reports that the key's last holder let its lease
+	// lapse before it finished. That caller may have acted.
 	TakenOver bool
 	// Vanished, if TakenOver, is the fence of that caller.
 	Vanished uint64
@@ -67,8 +67,7 @@ type Record struct {
 }
 
 // ErrNotHolder is returned by Extend, Complete and Release when the token no
-// longer holds the key: another caller took it over, or it was completed or
-// released already.
+// longer holds the key.
 var ErrNotHolder = errors.New("idempotency: not the holder of this key")
 
 // ErrStoreFull is returned by Acquire when a store cannot take another key.

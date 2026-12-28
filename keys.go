@@ -30,12 +30,11 @@ const (
 	// StatusReplayed: the stored result of an earlier call, or what
 	// [DedupeOptions.Check] or [ResolveOutcome] found out about it.
 	StatusReplayed = "replayed"
-	// StatusReleased: the result is not kept (see [DedupeOptions.Cache]),
-	// mostly because the tool says it did nothing. A retry runs the call again.
+	// StatusReleased: the result is not kept, so a retry runs the call again.
+	// See [DedupeOptions.Cache].
 	StatusReleased = "released"
 	// StatusUnrecorded: the call ran, but the store could not be told how it
-	// ended. A retry after the lease lapses gets [CodeOutcomeUnknown], or runs
-	// the call again if the tool is [Repeatable].
+	// ended. To a retry it looks like a call that vanished.
 	StatusUnrecorded = "unrecorded"
 )
 
@@ -53,10 +52,6 @@ const (
 // WithKey returns a context whose tools/call requests all carry key. Use a
 // fresh context per logical call: a second call with the key gets the first
 // one's result, or is rejected if its arguments differ.
-//
-// To resume after an [*OutcomeUnknownError], call the tool again with the key
-// from the error and the same arguments: a deduplicating server returns the
-// first result.
 func WithKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, keyCtx, key)
 }

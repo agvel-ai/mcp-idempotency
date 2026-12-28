@@ -174,7 +174,6 @@ func (s *Store) acquire(key, fingerprint string, lease, keep time.Duration) (rec
 	old := s.find(key, now)
 	if old != nil {
 		state := old.state(now)
-		// Only a retry of the same call may take a lapsed key over.
 		if state != idempotency.Lapsed || old.fingerprint != fingerprint {
 			found := *old
 			s.mu.Unlock()
