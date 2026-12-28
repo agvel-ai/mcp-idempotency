@@ -249,6 +249,18 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 	if x.told[name] == "" {
 		x.told[name] = "error: " + err.Error()
 	}
+	if t := x.told[name]; (t == StatusExecuted || t == StatusReplayed) && x.total() == 0 {
+		x.told[name] = "before anything happened that it was " + t
+	}
+}
+
+// total is how often the call has taken effect.
+func (x *exploration) total() int {
+	n := x.store.committed()
+	for _, a := range x.acts {
+		n += a
+	}
+	return n
 }
 
 // explore runs one order of steps to its end.
@@ -355,20 +367,13 @@ func (x *exploration) resume(p *pendingStep, v verb) {
 
 // broken says what is wrong with how it ended, if anything is.
 func (x *exploration) broken() string {
-	acts := x.store.committed()
-	for _, n := range x.acts {
-		acts += n
-	}
-	if acts > 1 {
-		return fmt.Sprintf("acted %d times", acts)
+	if n := x.total(); n > 1 {
+		return fmt.Sprintf("acted %d times", n)
 	}
 	mayStayUnknown := x.effect == OneShot && !x.check && !x.calm
 	for name, told := range x.told {
 		switch told {
-		case StatusExecuted, StatusReplayed:
-			if acts != 1 {
-				return name + " was told " + told + ", but nothing happened"
-			}
+		case StatusExecuted, StatusReplayed: // checked when it was told
 		case "not started", StatusReleased:
 			if x.acts[name]+x.store.writes[name] != 0 {
 				return name + " was told that it did nothing, but it acted"
