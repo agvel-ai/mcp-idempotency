@@ -15,5 +15,5 @@ Examples of what counts:
 - stored results that another user of the machine can read
 - input from a client that crashes or stalls the server
 
-The limits listed under "What it cannot do" in the README are known. Fixes go to
+The limits listed in the README are known. Fixes go to
 the latest release and `main`.

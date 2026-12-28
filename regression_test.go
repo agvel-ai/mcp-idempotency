@@ -262,7 +262,7 @@ func TestRT_StoredResultsUnbounded(t *testing.T) {
 
 // The key is the one from an OutcomeUnknownError.
 func TestRT_RetryAfterTTLRunsAgain(t *testing.T) {
-	t.Skip("accepted limit: a key is honoured for TTL; documented on DedupeOptions.TTL and in the README")
+	t.Skip("accepted limit: a key is honoured for TTL; documented on DedupeOptions.TTL")
 	store := NewMemoryStore()
 	now := time.Now()
 	store.setClock(func() time.Time { return now })
@@ -273,7 +273,7 @@ func TestRT_RetryAfterTTLRunsAgain(t *testing.T) {
 		return &mcp.CallToolResult{}, nil
 	})
 	h(t.Context(), "tools/call", rawCall("charge", "k", `{}`))
-	now = now.Add(24*time.Hour + time.Second) // README: "call again later with unknown.Key"
+	now = now.Add(24*time.Hour + time.Second)
 	res, err := h(t.Context(), "tools/call", rawCall("charge", "k", `{}`))
 	if runs.Load() != 1 {
 		t.Fatalf("same key 24h01s later ran again silently: status=%v err=%v", res.(*mcp.CallToolResult).Meta[MetaStatus], err)
