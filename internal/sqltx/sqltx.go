@@ -1,5 +1,5 @@
-// Package sqltx holds what the SQL stores share: transactions that outlive the
-// context they were begun with, and [idempotency.Tx] on top of one.
+// Package sqltx holds what the SQL stores share: mostly transactions that outlive
+// the context they were begun with, and [idempotency.Tx] on top of one.
 package sqltx
 
 import (
@@ -97,4 +97,16 @@ func (c *Claim) Commit(ctx context.Context, result []byte) error {
 func (c *Claim) Rollback() error {
 	defer c.End()
 	return c.Tx.Rollback()
+}
+
+// Changed returns [idempotency.ErrNotHolder] if a statement that should change the
+// row of a key changed none.
+func Changed(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	return idempotency.ErrNotHolder
 }

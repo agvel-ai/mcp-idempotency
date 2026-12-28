@@ -531,25 +531,13 @@ func (a auto) ExecContext(ctx context.Context, query string, args ...any) (res s
 // complete stores the result. Storing it again is no error: the answer to the
 // first try may have been lost.
 func (s *Store) complete(ctx context.Context, db execer, key, token string, result []byte, ttl time.Duration) error {
-	return one(db.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $3, until = `+after("$4")+`, forget_at = `+after("$4")+`
+	return sqltx.Changed(db.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $3, until = `+after("$4")+`, forget_at = `+after("$4")+`
 		WHERE key = $1 AND token = $2 AND (NOT done OR result = $3)`, []byte(key), token, result, ttl.Microseconds()))
-}
-
-// one returns ErrNotHolder if a statement that should change the key's row
-// changed none.
-func one(res sql.Result, err error) error {
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n > 0 {
-		return err
-	}
-	return idempotency.ErrNotHolder
 }
 
 // Extend implements [idempotency.Store].
 func (s *Store) Extend(ctx context.Context, key, token string, lease time.Duration) error {
-	return wrap("extend", one(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET until = t.t, forget_at = forget_at + (t.t - until)
+	return wrap("extend", sqltx.Changed(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET until = t.t, forget_at = forget_at + (t.t - until)
 		FROM (SELECT `+after("$3")+` AS t) AS t WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token, lease.Microseconds())))
 }
 
@@ -560,7 +548,7 @@ func (s *Store) Complete(ctx context.Context, key, token string, result []byte, 
 
 // Release implements [idempotency.Store].
 func (s *Store) Release(ctx context.Context, key, token string) error {
-	return wrap("release", one(auto{s}.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token)))
+	return wrap("release", sqltx.Changed(auto{s}.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token)))
 }
 
 // Lookup implements [idempotency.Store].
@@ -596,8 +584,8 @@ func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record,
 		AND result IS NOT DISTINCT FROM $4 AND forget_at > clock_timestamp()`
 	args := []any{[]byte(key), int64(old.Fence), old.State == idempotency.Done, old.Result}
 	if result == nil {
-		return wrap("resolve", one(auto{s}.ExecContext(ctx, `DELETE FROM `+s.table+where, args...)))
+		return wrap("resolve", sqltx.Changed(auto{s}.ExecContext(ctx, `DELETE FROM `+s.table+where, args...)))
 	}
-	return wrap("resolve", one(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $5, until = forget_at`+where,
+	return wrap("resolve", sqltx.Changed(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $5, until = forget_at`+where,
 		append(args, result)...)))
 }

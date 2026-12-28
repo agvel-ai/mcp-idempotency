@@ -212,7 +212,7 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 		}
 	}
 	if err != nil {
-		return idempotency.Record{}, fmt.Errorf("sqlitestore: acquire: %w", err)
+		return idempotency.Record{}, wrap("acquire", err)
 	}
 	return rec, nil
 }
@@ -398,8 +398,8 @@ func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, err
 }
 
 func wrap(op string, err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, idempotency.ErrNotHolder) {
+		return err
 	}
 	return fmt.Errorf("sqlitestore: %s: %w", op, err)
 }
@@ -455,34 +455,34 @@ func (s *Store) write(ctx context.Context, do change) error {
 // Extend implements [idempotency.Store]. It does not wait for the disk: if the power
 // goes, so does the call that holds the key.
 func (s *Store) Extend(ctx context.Context, key, token string, lease time.Duration) error {
-	return asHolder("extend", s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	return wrap("extend", s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		end := now.Add(lease).UnixMicro()
-		return one(tx.StmtContext(ctx, s.stmts[extendSQL]).ExecContext(ctx, end, end, []byte(key), token))
+		return sqltx.Changed(tx.StmtContext(ctx, s.stmts[extendSQL]).ExecContext(ctx, end, end, []byte(key), token))
 	}))
 }
 
 // Complete implements [idempotency.Store].
 func (s *Store) Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error {
-	return asHolder("complete", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	return wrap("complete", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		return s.complete(ctx, tx, now, key, token, result, ttl)
 	}))
 }
 
 func (s *Store) complete(ctx context.Context, tx *sql.Tx, now time.Time, key, token string, result []byte, ttl time.Duration) error {
 	end := now.Add(ttl).UnixMicro()
-	return one(tx.StmtContext(ctx, s.stmts[completeSQL]).ExecContext(ctx, result, end, end, []byte(key), token))
+	return sqltx.Changed(tx.StmtContext(ctx, s.stmts[completeSQL]).ExecContext(ctx, result, end, end, []byte(key), token))
 }
 
 // Release implements [idempotency.Store].
 func (s *Store) Release(ctx context.Context, key, token string) error {
-	return asHolder("release", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
-		return one(tx.StmtContext(ctx, s.stmts[releaseSQL]).ExecContext(ctx, []byte(key), token))
+	return wrap("release", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
+		return sqltx.Changed(tx.StmtContext(ctx, s.stmts[releaseSQL]).ExecContext(ctx, []byte(key), token))
 	}))
 }
 
 // Resolve implements [idempotency.Store].
 func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record, result []byte) error {
-	return asHolder("resolve", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	return wrap("resolve", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		rec, err := s.peekTx(ctx, tx, []byte(key), now)
 		switch {
 		case err != nil:
@@ -491,23 +491,11 @@ func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record,
 			rec.State != idempotency.Done && rec.State != idempotency.Lapsed:
 			return idempotency.ErrNotHolder
 		case result == nil:
-			return one(tx.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE fence = ?`, int64(rec.Fence)))
+			return sqltx.Changed(tx.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE fence = ?`, int64(rec.Fence)))
 		}
-		return one(tx.ExecContext(ctx, `UPDATE idempotency_keys SET done = 1, result = ?, until = forget_at WHERE fence = ?`,
+		return sqltx.Changed(tx.ExecContext(ctx, `UPDATE idempotency_keys SET done = 1, result = ?, until = forget_at WHERE fence = ?`,
 			result, int64(rec.Fence)))
 	}))
-}
-
-// one returns ErrNotHolder if a statement that should change the key's row
-// changed none.
-func one(res sql.Result, err error) error {
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil || n > 0 {
-		return err
-	}
-	return idempotency.ErrNotHolder
 }
 
 // settle is write, but the change is sure to last once it returns nil.
@@ -516,11 +504,4 @@ func (s *Store) settle(ctx context.Context, do change) error {
 		return err
 	}
 	return s.log.Wait()
-}
-
-func asHolder(op string, err error) error {
-	if errors.Is(err, idempotency.ErrNotHolder) {
-		return err
-	}
-	return wrap(op, err)
 }
