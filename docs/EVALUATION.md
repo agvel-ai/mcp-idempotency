@@ -207,27 +207,28 @@ two tenants using the same key; **g** two intended, identical calls.
 | oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 413 dup | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
 | finemcp cache + blind client | clean | clean | 413 dup | 120 dup | 120 dup | clean | clean | 1000 wrong |
 
-### Beside the two closest projects
+### Beside the closest projects
 
-This table comes from reading both. mcp-retry-safe (commit cd77972) is also modelled
-above, and its real code runs in the study below. [mcp-once](https://github.com/AmirK-S/mcp-once)
+This table comes from reading all three. mcp-retry-safe (commit cd77972) and
+mcp-tool-idempotency (commit 8c6ccc4) are also modelled above, and their real code runs in
+the study below. [mcp-once](https://github.com/AmirK-S/mcp-once)
 (C#, commit 9438c2e) was neither modelled nor run: its three effect classes give the same
 answers as `Transactional`, `Repeatable` and `OneShot` in its own published crash
 table, which was made by killing real servers on PostgreSQL. Most of the ideas in the
 first rows were theirs before they were here.
 
-| | mcp-idempotency | mcp-once | mcp-retry-safe |
-|---|---|---|---|
-| replays the result after a lost response; refuses a key reused with other arguments | yes | yes | yes |
-| exactly once for tools that write to the store's database | PostgreSQL, SQLite | PostgreSQL | no |
-| what a retry does after a crash is chosen per tool | yes | yes | no, it runs again |
-| outcome looked up from the key alone, with a digest | yes | no | yes |
-| an operator can settle an unknown outcome | yes | yes | no |
-| the server asks the provider about an unknown outcome | yes | no | no |
-| a retry after the record is gone | refused, with a timed key | records are never deleted | runs again |
-| one key covers a call that stops to ask for input | yes | not mentioned | no |
-| stores | PostgreSQL, SQLite, files, memory | PostgreSQL | PostgreSQL, Redis, DynamoDB, memory |
-| language | Go | C# | TypeScript |
+| | mcp-idempotency | mcp-once | mcp-retry-safe | mcp-tool-idempotency |
+|---|---|---|---|---|
+| replays the result after a lost response; refuses a key reused with other arguments | yes | yes | yes | yes |
+| exactly once for tools that write to the store's database | PostgreSQL, SQLite | PostgreSQL | no | no |
+| what a retry does after a crash is chosen per tool | yes | yes | no, it runs again | per store: it runs again, or with `onLeaseExpired: 'uncertain'` the key is blocked |
+| outcome looked up from the key alone, with a digest | yes | no | yes | no |
+| an operator can settle an unknown outcome | yes | yes | no | can clear the key |
+| the server asks the provider about an unknown outcome | yes | no | no | no |
+| a retry after the record is gone | refused, with a timed key | records are never deleted | runs again | runs again |
+| one key covers a call that stops to ask for input | yes | not mentioned | no | not mentioned |
+| stores | PostgreSQL, SQLite, files, memory | PostgreSQL | PostgreSQL, Redis, DynamoDB, memory | PostgreSQL, memory |
+| language | Go | C# | TypeScript | TypeScript |
 
 ### In a published study, with the tools' real code
 

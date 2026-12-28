@@ -155,6 +155,17 @@ stopped. If the disk fails, or the log is damaged before its last write, the sto
 refuses to work instead of forgetting keys. Damage to the last write looks like
 one that a crash cut short, so it is dropped, with the changes of every call that shared it.
 
+## Stores
+
+| store | for | `Transactional` |
+|---|---|---|
+| `postgresstore` | servers on several machines | yes |
+| `sqlitestore` | servers on one machine, no cgo | yes |
+| `filestore` | one process, no database, not on Windows | no |
+| `NewMemoryStore` | tests: a restart forgets every key | no |
+
+Your own store works too, if it passes [`storetest`](#writing-a-store).
+
 ## Wire contract
 
 | name | value |

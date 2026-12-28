@@ -4,21 +4,62 @@
 </picture>
 
 <p align="center">
-  <b>Retry MCP tool calls without doing the work twice.</b><br>
-  Client retry and server deduplication, as middleware for the official Go SDK.
+  <b>Your agent retries. Your customer pays once.</b><br>
+  Middleware for the official MCP Go SDK, for any tool that pays, sends or writes.
 </p>
 
 <p align="center">
-  <img alt="Go 1.26" src="https://img.shields.io/badge/go-1.26-00ADD8">
-  <img alt="go-sdk v1.9.1" src="https://img.shields.io/badge/modelcontextprotocol%2Fgo--sdk-v1.9.1-0f172a">
-  <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-f59e0b">
+  <a href="https://pkg.go.dev/github.com/agvel-ai/mcp-idempotency"><img alt="Go reference" src="https://pkg.go.dev/badge/github.com/agvel-ai/mcp-idempotency.svg"></a>
+  <a href="https://github.com/agvel-ai/mcp-idempotency/actions/workflows/test.yml"><img alt="Tests" src="https://github.com/agvel-ai/mcp-idempotency/actions/workflows/test.yml/badge.svg?branch=main"></a>
 </p>
 
-For any MCP tool that pays, sends or writes. An agent calls `refund`, and the response is
-lost. If it retries, it may refund twice. If it gives up, it may report a failure for a
-refund that happened. With this library the agent sends a key with each write. The server
-keeps the result under that key, and answers every retry with it. When nobody can know
-whether a call acted, the caller is told so, and gets the key to find out.
+An agent calls `refund` and the answer gets lost. Try again, and it may refund twice. Give
+up, and it may report a failure for a refund that went through. With this library, the
+retry carries the same key and gets the first answer back.
+
+## Why this one
+
+**2.7 times the payments per second of the next tool we measured:**
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
+    <img width="600" src="docs/assets/speed-light.svg" alt="Payments per second, recorded in the PostgreSQL that holds the keys, with 16 callers, two servers and every commit forced to disk: mcp-idempotency 1,818, mcp-retry-safe 662, mcp-tool-idempotency 655, no library 2,004.">
+  </picture>
+</p>
+
+It saves the payment and its key in one commit, where the other two need three. If the tool
+calls an outside provider instead, all three are level. The disk here takes 4 ms to sync: on
+faster ones the lead shrinks, and with no syncing others are faster.
+[All the numbers](docs/EVALUATION.md#speed-beside-the-tools-real-code)
+
+**The only one of the MCP tools we read that can ask your provider what happened, that
+refuses an expired key, and that writes exactly once to SQLite as well as PostgreSQL:**
+
+| | **mcp-idempotency** | [mcp-once](https://github.com/AmirK-S/mcp-once) | [mcp-retry-safe](https://github.com/ogdevhq/mcp-retry-safe) | [mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency) |
+|---|---|---|---|---|
+| Language | **Go** | C# | TypeScript | TypeScript |
+| Server dies after acting | **not run again**, unless you allow it | not run again, unless you allow it | runs again | runs again, unless you forbid it |
+| Writes to your own database | **exactly once**: PostgreSQL, SQLite | exactly once: PostgreSQL | can repeat | can repeat, or end unknown |
+| Outcome unknown | **can ask your provider**, or you settle it | you settle it | runs again | runs again, or you settle it |
+| Retry after the key expired | **refused**, if made with `NewKey` | keys never expire | runs again | runs again |
+| Stores | PostgreSQL, SQLite, files | PostgreSQL | PostgreSQL, Redis, DynamoDB | PostgreSQL |
+
+mcp-once also needs one commit, and was not measured. In our
+[models of three Go tools](docs/EVALUATION.md#against-other-tools), mcp-redoubt, mcp-resile
+and finemcp, a call that timed out could run twice. Here it ends as "outcome unknown".
+
+## We tried to break it
+
+| what we did | what happened |
+|---|---|
+| Dropped requests and lost answers for 5,000 orders | **0 paid twice.** Blind retries made 1,230 extra charges |
+| Killed 159 servers during 1,320 calls | **0 acted twice, 0 false answers.** 6 calls ended as "outcome unknown" |
+| Simulated 1,015,500 sequences of crashes, stalls and retries | **0 acted twice, 0 false answers** |
+| Broke its code on purpose, in 97 ways | **The tests noticed all 97** |
+| Ran it through [somebody else's study](https://github.com/adamlahbib/mcp-retry-safety-replication) of MCP retry tools | **12 of 13 cases right**, level with the best. The miss: a client that makes a new key for each retry |
+
+## Start
 
 ```sh
 go get github.com/agvel-ai/mcp-idempotency
@@ -38,93 +79,46 @@ srv.AddReceivingMiddleware(idempotency.Dedupe(store, idempotency.DedupeOptions{
 // Client. Retry learns from the list which tools are safe to retry.
 client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{}))
 session, err := client.Connect(ctx, transport, nil)
-tools, err := session.ListTools(ctx, nil)
+_, err = session.ListTools(ctx, nil)
 ```
 
-[doc_test.go](doc_test.go) is a complete program.
+[doc_test.go](doc_test.go) has a complete example. Clients in other languages put the key in
+`_meta["idempotency-key"]`. Coding agents can use the [skill](skills/mcp-idempotency/SKILL.md).
 
-## If the server dies in the middle of a call
+## If the server dies mid-call
 
-You say what each tool does, and that decides what can be promised:
+Say what each tool does, and you know what a retry does:
 
-| your tool | `Effect` | what happens |
+| your tool | `Effect` | a retry |
 |---|---|---|
-| writes only through `TxFromContext`, to the database that holds the keys | `Transactional` | exactly once: the write commits together with its key |
-| sends `StepKey(tenant, key)` to a provider that acts once per key | `Repeatable` | a retry runs it again, and the provider acts once |
-| calls something that can be asked afterwards | `OneShot` with a `Check` | a retry asks first, then replays or runs |
-| anything else | `OneShot`, the default | never run again; the caller is told that the outcome is unknown |
+| writes to the database that holds the keys, through `TxFromContext` | `Transactional` | runs it exactly once |
+| sends `StepKey(tenant, key)` to a provider that acts once per key | `Repeatable` | runs it again, and the provider acts once |
+| calls something you can ask afterwards | `OneShot` with a `Check` | asks first, then replays, runs, or says "not settled yet" |
+| anything else | `OneShot`, the default | never runs it again, and says "outcome unknown" |
 
-## Rules
+A tool wrongly marked `Repeatable` can act twice.
 
-- **Send the same key again.** `Retry` makes a key for each `CallTool`, for its own
-  retries only. To call again after that, pass the key with `WithKey`. `StepKey` gives a
-  restarted agent the same key for the same step of a run.
+## Before you rely on it
+
+- **It is experimental.** Power cuts and PostgreSQL failover were not tested.
 - **A call without a key is not protected.** `RequireKey` refuses it.
-- **All copies of a server share one store.**
-- **`Scope` is the tenant or user, never the session**, which changes on a reconnect.
-- **Late retries:** a record is kept for 24 hours by default. After that, a key from
-  `NewKey`, or from `StepKey` with such a run, is refused. Any other key runs again.
-
-## Stores
-
-| store | for | `Transactional` |
-|---|---|---|
-| `postgresstore` | servers on several machines | yes |
-| `sqlitestore` | servers on one machine, no cgo | yes |
-| `filestore` | one process, no database, not on Windows | no |
-| `NewMemoryStore` | tests: it forgets every key when it stops | no |
-
-Your own store works too, if it passes [`storetest`](storetest).
-
-## Measured
-
-- **Lost responses:** 5,000 orders with dropped requests and lost responses. Blind retry
-  charged 1,230 duplicates. This library charged none, and every order succeeded, with up
-  to 8 attempts.
-- **Killed servers:** 159 kills during 1,320 calls over HTTP. No second effect and no
-  false answer; 6 calls, all to a plain `OneShot` tool, ended as outcome unknown.
-- **Simulated crashes:** 1,015,500 different sequences of the steps of two or three
-  attempts at one call, with crashes and stalls between them. No second effect and no
-  false answer.
-- **A study by others**, which we ran again with this library added, on a store that
-  survives a restart: 10 of 11 single-server cases right, and both two-server cases. That
-  ties with the best of the other five tools. The miss: a client that makes a new key for
-  each retry.
-- **Speed:** payments per second with 16 callers, two servers and one PostgreSQL that
-  forces every commit to disk:
-
-| | payments/s |
-|---|---:|
-| no protection | 2,004 |
-| **mcp-idempotency, `Transactional`** | **1,818** |
-| mcp-retry-safe | 662 |
-| mcp-tool-idempotency | 655 |
-
-A payment here is one row in that database. The lead comes from committing it together
-with its key. It shrinks on faster disks, and is lost when a commit costs almost nothing.
-Method, raw results, and where other tools are faster:
-[docs/EVALUATION.md](docs/EVALUATION.md).
-
-## Limits
-
-- If the store is lost, so are the keys. That includes a PostgreSQL failover that loses
-  the last commits.
-- If your backend already refuses duplicates by a natural key, such as an order number,
-  blind retries are as safe, and you do not need this.
-- There is no Redis or DynamoDB store.
-  [mcp-retry-safe](https://github.com/ogdevhq/mcp-retry-safe) (TypeScript) has both. For C#
-  there is [mcp-once](https://github.com/AmirK-S/mcp-once), which also commits a write
-  together with its key.
+- **A new key is a new payment.** `Retry` keeps one key for its own retries. After a
+  restart, send the same one with `WithKey` and `StepKey`.
+- **`Scope` is the tenant or user,** never the session, which changes on a reconnect.
+- **Every copy of a server uses the same store:** `postgresstore` for several machines,
+  `sqlitestore` for one, `filestore` for one process without a database, not on Windows. If
+  the store is lost, so are the keys.
+- **Keys last 24 hours by default.** After that, a key from `NewKey` is refused, and one you
+  made up yourself runs again.
+- **You may not need this** if your backend already refuses a duplicate order number.
 
 ## More
 
-- [Reference](docs/REFERENCE.md): handlers, when the client retries, what the server
-  answers, the wire contract for other languages
-- [Evaluation](docs/EVALUATION.md): measurements, comparisons, adversarial reviews
-- [Skill for coding agents](skills/mcp-idempotency/SKILL.md)
-- [Contributing](.github/CONTRIBUTING.md), [security](.github/SECURITY.md), [changelog](CHANGELOG.md)
+[Reference](docs/REFERENCE.md) · [Evaluation](docs/EVALUATION.md) ·
+[Changelog](CHANGELOG.md) · [Contributing](.github/CONTRIBUTING.md) ·
+[Security](.github/SECURITY.md)
 
-Experimental. Tested on Go 1.26 and 1.27, PostgreSQL 14 and 18, and go-sdk v1.9.1.
+Tested on Go 1.26 and 1.27, PostgreSQL 14 and 18, and go-sdk v1.9.1.
 
 Created by [Ashwin Gopalsamy](https://github.com/ashwingopalsamy) at
 [Agvel](https://agvel.org). Licensed under [Apache 2.0](LICENSE): whoever passes this code
