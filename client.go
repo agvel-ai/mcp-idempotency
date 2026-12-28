@@ -331,52 +331,23 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 	start := time.Now()
 	open := false // the call may have run, or be running, under this key
 	for n := 1; ; n++ {
-		actx, cancel := ctx, context.CancelFunc(func() {})
-		if r.opts.AttemptTimeout > 0 {
-			actx, cancel = context.WithTimeout(ctx, r.opts.AttemptTimeout)
-		}
-		res, err := next(actx, method, req)
-		cancel()
-
+		res, err := r.attempt(ctx, next, method, req)
 		cls, hint := r.classify(res, err)
-		// Unknown outcome is safe to retry only if running the call twice
-		// cannot do the work twice.
 		dedupes := key != "" && r.serverDedupes(sess, st, p.Name)
+		// An unknown outcome is safe to retry only if running the call twice
+		// cannot do the work twice.
 		safe := tr.idempotent || dedupes
-		retry := false
-		reason := "not retryable"
-		switch cls {
-		case clsServerUnknown:
-			reason = "interrupted on the server"
-			if we, ok := errors.AsType[*jsonrpc.Error](err); ok && we.Code == CodeKeyExpired {
-				reason = "key expired"
-			}
-		case clsInProgress:
-			retry = key != "" // the same key cannot run twice
-		case clsNotStarted:
-			retry = !tr.noRetry // the server says nothing ran
-		case clsRetryableResult:
-			retry = !tr.noRetry
-		case clsRetryableCode, clsUnknown:
-			retry = !tr.noRetry && safe
-			if cls == clsUnknown && errors.Is(err, mcp.ErrConnectionClosed) {
-				retry, reason = false, "connection closed"
-			}
-		}
-		if ctx.Err() != nil {
-			retry, reason = false, "deadline"
-		}
-
+		retry, reason := mayRetry(cls, err, tr, safe)
 		var delay time.Duration
-		if retry {
-			switch {
-			case n >= r.opts.MaxAttempts:
-				retry, reason = false, "attempts exhausted"
-			default:
-				delay = max(hint, r.backoff(n))
-				if r.opts.MaxElapsed > 0 && time.Since(start)+delay > r.opts.MaxElapsed {
-					retry, reason = false, "deadline"
-				}
+		switch {
+		case ctx.Err() != nil:
+			retry, reason = false, "deadline"
+		case retry && n >= r.opts.MaxAttempts:
+			retry, reason = false, "attempts exhausted"
+		case retry:
+			delay = max(hint, r.backoff(n))
+			if r.opts.MaxElapsed > 0 && time.Since(start)+delay > r.opts.MaxElapsed {
+				retry, reason = false, "deadline"
 			}
 		}
 		if r.opts.OnAttempt != nil {
@@ -406,6 +377,41 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 		}
 		return res, err
 	}
+}
+
+// attempt sends the call once.
+func (r *retrier) attempt(ctx context.Context, next mcp.MethodHandler, method string, req mcp.Request) (mcp.Result, error) {
+	if r.opts.AttemptTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.opts.AttemptTimeout)
+		defer cancel()
+	}
+	return next(ctx, method, req)
+}
+
+// mayRetry reports whether another attempt may follow one that ended as cls
+// with err, or why not. safe says whether the tool may run twice.
+func mayRetry(cls class, err error, tr toolTraits, safe bool) (retry bool, reason string) {
+	const no = "not retryable"
+	switch cls {
+	case clsServerUnknown:
+		if we, ok := errors.AsType[*jsonrpc.Error](err); ok && we.Code == CodeKeyExpired {
+			return false, "key expired"
+		}
+		return false, "interrupted on the server"
+	case clsInProgress:
+		return !tr.readOnly, no // it was sent with a key, which cannot run twice
+	case clsNotStarted, clsRetryableResult:
+		return !tr.noRetry, no // nothing ran, or the tool asks to be called again
+	case clsUnknown:
+		if errors.Is(err, mcp.ErrConnectionClosed) {
+			return false, "connection closed"
+		}
+		return safe && !tr.noRetry, no
+	case clsRetryableCode:
+		return safe && !tr.noRetry, no
+	}
+	return false, no
 }
 
 // settles reports whether the last answer also settles an earlier attempt

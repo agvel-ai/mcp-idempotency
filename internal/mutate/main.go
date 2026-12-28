@@ -61,7 +61,7 @@ var mutants = []mutant{
 	{"a success that is not kept is rolled back", "tx.go", "case ctr.IsError && !c.opts.Cache(ctr):", "case !c.opts.Cache(ctr):", ".", "TransactionalTool"},
 	{"the status tool shows other callers' calls", "status.go", "rec, err := store.Lookup(ctx, storeKey(s, in.Key))", `rec, err := store.Lookup(ctx, storeKey("alice", in.Key))`, ".", "StatusTool"},
 	{"the client retries a server that does not deduplicate", "client.go", "safe := tr.idempotent || dedupes", "safe := true", ".", "NotRetriedWithoutDedupe"},
-	{"the client sends a new key with every attempt", "client.go", "		res, err := next(actx, method, req)", "		if p, ok := req.GetParams().(*mcp.CallToolParams); ok && key != \"\" {\n			p.Meta[MetaKey] = NewKey()\n		}\n		res, err := next(actx, method, req)", ".", "LostResponse|ExactlyOnce"},
+	{"the client sends a new key with every attempt", "client.go", "		res, err := r.attempt(ctx, next, method, req)", "		if p, ok := req.GetParams().(*mcp.CallToolParams); ok && key != \"\" {\n			p.Meta[MetaKey] = NewKey()\n		}\n		res, err := r.attempt(ctx, next, method, req)", ".", "LostResponse|ExactlyOnce"},
 	{"a late error hides an earlier attempt", "client.go", "if !unknown && open && !settles(res, err, dedupes) {", "if false {", ".", "LateError"},
 	{"memory: a lapsed key looks new", "store.go", "rec.TakenOver, rec.Vanished = true, r.fence", "_ = r.fence", "./storetest", "."},
 	{"memory: a stale holder can finish", "store.go", "if r == nil || r.done || r.token() != token {", "if r == nil || r.done {", "./storetest", "."},
