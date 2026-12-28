@@ -124,12 +124,19 @@ every order their steps can take, with crashes, stalls and lost commits in
 between: 1,015,500 orders, none with a second effect or a false answer.
 49 deliberate breaks of the library check that these tests would notice.
 
-The comparison with six other MCP retry and dedupe tools runs **models** of
-them: small Go versions of each policy, written from its source. Their own code
-was not run. Against those models, mcp-idempotency with `sqlitestore` is clean
-or honest in every scenario. One rival
-([tripl3tr3s/mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency))
-comes close with four non-default settings and a durable store.
+**In a published study, against other tools' real code.** A
+[study](https://github.com/adamlahbib/mcp-retry-safety-replication) by someone else
+runs five MCP retry tools through up to 13 cases, 50 times each. With this library added on
+the same machine, `sqlitestore` with a `Scope` was right in 10 of the 11 single-server
+cases and `postgresstore` in both two-server cases. It ran the call twice in one: when
+the client makes a new key for each retry, the server cannot tell that it is a retry.
+[mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency) at its safest
+settings scored the same, so this is a tie, not a win
+([results](docs/EVALUATION.md#in-a-published-study-with-the-tools-real-code)).
+
+A second comparison runs **models** of six tools: small Go versions of each policy,
+written from its source, not their own code. Against those, mcp-idempotency with
+`sqlitestore` is clean or honest in every scenario.
 
 **Cost of a deduplicated write.** 13 microseconds with `NewMemoryStore` and 8
 milliseconds with `sqlitestore`, on an Apple M4 Pro. On a GitHub runner with
@@ -336,7 +343,7 @@ what became of it.
 
 ## Compared with the closest projects
 
-Both were read, not run: [AmirK-S/mcp-once](https://github.com/AmirK-S/mcp-once)
+This table comes from reading both, not running them: [AmirK-S/mcp-once](https://github.com/AmirK-S/mcp-once)
 (C#, commit 9438c2e) and
 [ogdevhq/mcp-retry-safe](https://github.com/ogdevhq/mcp-retry-safe) (TypeScript,
 commit cd77972). Most of the ideas in the first rows were theirs before they were here.
@@ -364,9 +371,13 @@ recorded there.
 Other tools read for the comparison, at pinned commits (see docs/EVALUATION.md):
 [tripl3tr3s/mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency) (TypeScript server store),
 [krish-shahh/mcp-idempotent](https://github.com/krish-shahh/mcp-idempotent) (TypeScript proxy, derived keys),
+[federiconbaez/cortex9-mcp-idempotency-journal](https://github.com/federiconbaez/cortex9-mcp-idempotency-journal) (Rust proxy, on-disk journal),
+[AlienatedAliens/epistemic-guard](https://github.com/AlienatedAliens/epistemic-guard) (Python proxy, signed receipts),
 [oscarbol09/mcp-redoubt](https://github.com/oscarbol09/mcp-redoubt) (Go proxy, on-disk store),
 [cinar/mcp-resile](https://github.com/cinar/mcp-resile) (Go gateway, retries policy-matched tools on 502, 503 and 504),
 [finemcp/finemcp](https://github.com/finemcp/finemcp) (Go caching middleware).
+Outside MCP, [Ayush-yadav11/agent-recovery-runtime](https://github.com/Ayush-yadav11/agent-recovery-runtime)
+(Python, LangGraph) also checks with the outside service when an outcome is unknown.
 The key header follows the IETF draft
 [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/);
 the canonical JSON for fingerprints is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785).

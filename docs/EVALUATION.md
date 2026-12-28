@@ -28,12 +28,12 @@ Each instrument is aimed at a different way to be wrong.
 | tests named in the second review below | the breaks a second review found | that each stays fixed |
 | `storetest` | any `Store` or `TxStore`: memory, SQLite, PostgreSQL 14 and 18 | the store rules the middleware relies on |
 | `cmd/rivalbench` | the real library beside Go models of six other tools | how the policies compare on the same faults |
+| a published study, run with this library added | the real library beside the real code of five other tools | whether an outside test agrees |
 
-The rival numbers come from **models**, not from the rivals' code. Each model
+The numbers from `cmd/rivalbench` come from **models**, not from the rivals' code. Each model
 is a small Go reimplementation of the policy read from the rival's source at a
 pinned commit, with file and line references in `cmd/rivalbench/servers.go`
-and `clients.go`. Running the rivals themselves would mean installing their
-dependencies, which this evaluation did not do. A model can be wrong where the
+and `clients.go`. A model can be wrong where the
 source is subtle; each row should be read as "this policy, as read", not as a
 verdict on the project.
 
@@ -211,17 +211,67 @@ table. mcp-retry-safe is modelled above. [mcp-once](https://github.com/AmirK-S/m
 answers as `Transactional`, `Repeatable` and `OneShot` in its own published crash
 table, which was made by killing real servers on PostgreSQL.
 
+### In a published study, with the tools' real code
+
+[Deduplication Is Not Intent](https://github.com/adamlahbib/mcp-retry-safety-replication)
+(commit fe3b87c) is somebody else's study. It runs the real code of five MCP retry tools
+through up to 13 cases, 50 times each, and checks what really happened against what the
+client was told. Here all of it was run again with mcp-idempotency added: 13,850 runs on
+28 December 2026 ([raw](results/retry-study.txt)).
+
+Each result below was the same in all 50 runs, apart from two epistemic-guard runs explained further down. The single-server cases were repeated with
+random timing, with the same result.
+
+| one server, durable store | gave a wrong result without saying so |
+|---|---|
+| **mcp-idempotency, `sqlitestore`, Scope by user** | new key on each retry |
+| mcp-tool-idempotency, safest settings, scoped by user | new key on each retry |
+| cortex9-mcp-idempotency-journal, a session per user | new key on each retry |
+| mcp-idempotency, `sqlitestore`, SingleTenant | new key on each retry; two users with one key |
+| epistemic-guard | new key on each retry; two users with one key |
+| mcp-retry-safe, scoped by user | new key on each retry; crash after the effect |
+| mcp-idempotent, keys derived from the call | crash after the effect; restart; deliberate repeat; another user's change in between; reworded retry |
+
+| two servers, one PostgreSQL | gave a wrong result without saying so |
+|---|---|
+| **mcp-idempotency, `postgresstore`** | none |
+| mcp-tool-idempotency, safest settings | none |
+| mcp-tool-idempotency, defaults | server stalled past its lease |
+| mcp-retry-safe | server stalled past its lease |
+
+So this library ties with two others on one server, and with one on two. It does not
+beat them here. The study does not test what sets this library apart: late retries, writes
+that commit with their record, and asking the provider about an unknown outcome.
+
+What to know before relying on it:
+
+- The author of this library ran it. The expected results were written down first, and all came out.
+- The study tests scoping only with two users who share a key, so the scoped rows for
+  the other tools combine that case with their unscoped runs of the rest. The scoped
+  mcp-idempotency row ran every case.
+- The other tools' results match the published ones in all 209 cells, after one
+  correction. Two epistemic-guard cells lost one run each because another program held the
+  TCP port the study picked. Both cells were rerun, 50 times each, and came out as published.
+- For the stalled server, the study blocks Node's event loop. That does not stop Go from
+  renewing a lease, so here the whole process was stopped for the same 3 seconds.
+- The adapter is not in this repository: it follows the study's mock server, and the
+  study has no licence.
+- mcp-retry-safe is at bbff6e7 there, not at the commit modelled above. mcp-once is not in the study.
+
 ## Verdict
 
-**Where it is better.** Of the tools read here, it is the only one that asks the
+**Where it is better.** Of the MCP tools read here (cortex9-mcp-idempotency-journal and
+epistemic-guard were run, not read closely), it is the only one that asks the
 provider about an unknown outcome, that refuses a key whose record is gone instead of
 running it again or keeping records for good, and whose key also covers a call that
 stops to ask for input. It is also the only one that offers exactly-once writes on
 SQLite as well as PostgreSQL. With `sqlitestore` it is clean or honest in every
-scenario of the table above.
+scenario of the `rivalbench` table.
 
-**Where it is equal.** mcp-once gives the same guarantees across a crash, for tools
-that write to PostgreSQL, forward a key or can do neither. mcp-retry-safe also looks up
+**Where it is equal.** In the published study it ties with mcp-tool-idempotency at its
+safest settings, and on one server with cortex9-mcp-idempotency-journal. mcp-once gives
+the same guarantees across a crash, for tools that write to PostgreSQL, forward a key
+or can do neither. mcp-retry-safe also looks up
 an outcome by its key with a digest. In scenarios a, b, e and g the careful rivals are
 as clean. Nothing here beats a tool that already deduplicates by a natural key.
 
@@ -307,7 +357,8 @@ vanished before are treated by the new one.
 
 ## Caveats
 
-- Rival rows are models of their policies, not runs of their code.
+- Rival rows from `rivalbench` are models of their policies, not runs of their code. Only
+  the five tools in the published study were run.
 - All tables but those of the killed servers use the SDK's in-memory transport on one
   machine, so there is no real network latency. The slow-handler and rival tables
   depend on timing as well as on seeds.
