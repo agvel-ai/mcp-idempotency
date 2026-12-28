@@ -525,6 +525,27 @@ func TestLateErrorDoesNotSettleEarlierAttempt(t *testing.T) {
 		_, err = cs.CallTool(WithKey(ctx, "k"), p)
 		check(t, h, err)
 	})
+	t.Run("store down after a retryable code", func(t *testing.T) {
+		h := newHarness()
+		st := &downAfter{Store: NewMemoryStore()}
+		st.n.Store(1)
+		reset := func(next mcp.MethodHandler) mcp.MethodHandler {
+			n := 0
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				res, err := next(ctx, method, req)
+				if method == "tools/call" {
+					if n++; n == 1 {
+						return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "upstream reset"}
+					}
+				}
+				return res, err
+			}
+		}
+		cs := h.connect(t, setup{dedupe: true, store: st, clientMW: []mcp.Middleware{reset},
+			retry: fast(RetryOptions{RetryableCodes: []int64{jsonrpc.CodeInternalError}})})
+		_, err := cs.CallTool(ctx, callCharge("o1"))
+		check(t, h, err)
+	})
 	t.Run("nothing lost", func(t *testing.T) {
 		h := newHarness()
 		st := &downAfter{Store: NewMemoryStore()}

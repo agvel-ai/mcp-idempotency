@@ -70,7 +70,9 @@ type RetryOptions struct {
 	// retried. Default: IsError with _meta "retryable": true.
 	RetryableResult func(*mcp.CallToolResult) bool
 	// RetryableCodes lists JSON-RPC error codes worth retrying when a retry
-	// is safe. [CodeInProgress] is always retried. Default: none.
+	// is safe. [CodeInProgress] is always retried. Such a code does not say
+	// whether the call ran, so if the retries fail too, the outcome is
+	// unknown. Default: none.
 	RetryableCodes []int64
 
 	// OnAttempt, if set, is called after every attempt.
@@ -378,7 +380,7 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 			retry, reason = false, "deadline"
 		}
 		if retry {
-			open = open || cls == clsUnknown || cls == clsInProgress
+			open = open || cls == clsUnknown || cls == clsInProgress || cls == clsRetryableCode
 			continue
 		}
 		unknown := cls == clsServerUnknown
