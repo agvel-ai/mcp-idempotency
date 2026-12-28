@@ -3,8 +3,6 @@ package idempotency
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,8 +98,7 @@ func statusOf(rec Record) (CallStatus, error) {
 		if err != nil {
 			return CallStatus{}, fmt.Errorf("idempotency: stored result: %w", err)
 		}
-		sum := sha256.Sum256(canon)
-		return CallStatus{Status: "completed", Result: rec.Result, Digest: hex.EncodeToString(sum[:])}, nil
+		return CallStatus{Status: "completed", Result: rec.Result, Digest: hexSum(canon)}, nil
 	}
 	return CallStatus{}, fmt.Errorf("idempotency: store returned state %v", rec.State)
 }

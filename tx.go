@@ -66,7 +66,7 @@ func (c *call) runTx(ctx context.Context, rec *Record, tx Tx) (mcp.Result, error
 
 	ctr, _ := res.(*mcp.CallToolResult)
 	switch {
-	case err != nil && refused(err):
+	case refused(err):
 		return res, c.rollBack(ctx, tx, "released", err)
 	case err != nil, hctx.Err() != nil && (ctr == nil || ctr.IsError):
 		return nil, c.rollBack(ctx, tx, "rolled-back", rolledBack("it failed: "+errString(err, ctr)))

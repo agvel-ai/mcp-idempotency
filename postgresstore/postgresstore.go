@@ -131,8 +131,6 @@ func (s *Store) lockID(key string) int64 {
 
 var readCommitted = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 
-func micros(d time.Duration) int64 { return d.Microseconds() }
-
 // after is an SQL expression for the database's time plus a number of
 // microseconds.
 func after(param string) string {
@@ -202,7 +200,7 @@ func (s *Store) quick(ctx context.Context, q querier, key, fingerprint, token st
 		FROM `+s.table+`
 		WHERE key = $1::bytea AND forget_at > clock_timestamp() AND (done OR until > clock_timestamp())
 			AND NOT EXISTS (SELECT FROM took)`,
-		[]byte(key), fingerprint, token, micros(lease), micros(lease)+micros(keep), s.lockID(key), stall).
+		[]byte(key), fingerprint, token, lease.Microseconds(), lease.Microseconds()+keep.Microseconds(), s.lockID(key), stall).
 		Scan(&took, &done, &rec.Fence, &rec.Fingerprint, &rec.Result, &rec.Now, &isolation, &set)
 	if err == nil && isolation != "read committed" || sqlState(err) == serializationFailure {
 		s.strict.Store(true)
@@ -256,7 +254,7 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint, token s
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
 		VALUES ($1, $2, $3, `+after("$4")+`, `+after("$5")+`) RETURNING fence, clock_timestamp()`,
-		[]byte(key), fingerprint, rec.Token, micros(lease), micros(lease)+micros(keep)).Scan(&rec.Fence, &rec.Now)
+		[]byte(key), fingerprint, rec.Token, lease.Microseconds(), lease.Microseconds()+keep.Microseconds()).Scan(&rec.Fence, &rec.Now)
 	return rec, err
 }
 
@@ -419,7 +417,7 @@ func (s *Store) findClaim(ctx, caller context.Context, key string, lease, keep t
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
 			VALUES ($1, $2, $3, `+after("$4")+`, clock_timestamp())
-			ON CONFLICT (key) DO UPDATE SET until = excluded.until`, []byte(key), was.Fingerprint, was.Token, micros(time.Minute))
+			ON CONFLICT (key) DO UPDATE SET until = excluded.until`, []byte(key), was.Fingerprint, was.Token, time.Minute.Microseconds())
 		return err
 	}
 	// What lost the answer may take a moment to pass.
@@ -534,7 +532,7 @@ func (a auto) ExecContext(ctx context.Context, query string, args ...any) (res s
 // first try may have been lost.
 func (s *Store) complete(ctx context.Context, db execer, key, token string, result []byte, ttl time.Duration) error {
 	return one(db.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $3, until = `+after("$4")+`, forget_at = `+after("$4")+`
-		WHERE key = $1 AND token = $2 AND (NOT done OR result = $3)`, []byte(key), token, result, micros(ttl)))
+		WHERE key = $1 AND token = $2 AND (NOT done OR result = $3)`, []byte(key), token, result, ttl.Microseconds()))
 }
 
 // one returns ErrNotHolder if a statement that should change the key's row
@@ -552,7 +550,7 @@ func one(res sql.Result, err error) error {
 // Extend implements [idempotency.Store].
 func (s *Store) Extend(ctx context.Context, key, token string, lease time.Duration) error {
 	return wrap("extend", one(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET until = t.t, forget_at = forget_at + (t.t - until)
-		FROM (SELECT `+after("$3")+` AS t) AS t WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token, micros(lease))))
+		FROM (SELECT `+after("$3")+` AS t) AS t WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token, lease.Microseconds())))
 }
 
 // Complete implements [idempotency.Store].
