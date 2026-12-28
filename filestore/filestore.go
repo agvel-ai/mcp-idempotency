@@ -97,8 +97,8 @@ var errClosed = errors.New("the store is closed")
 // Open opens the store in the directory dir, creating it, readable only by its
 // owner, if it does not exist. Its parent has to exist. It fails if another process
 // has the store open, or if the log is damaged in a way that a crash or a power cut
-// cannot explain. Damage to the very last change looks like one of these, so that
-// change is dropped.
+// cannot explain. Damage to the last write looks like one of these, so that write is
+// dropped, with the changes of every call that shared it.
 //
 // Every change is synced to disk before a call runs or its result is returned. Once
 // writing to the disk has failed, the store refuses every call until it is opened

@@ -64,8 +64,9 @@ func Example() {
 		log.Fatal(err)
 	}
 
-	// The agent supplies the key, so a restarted run reuses it.
-	call := idempotency.WithKey(ctx, "refund-ch_123")
+	// Save the run with the agent's state: restarted, it sends the same key.
+	run := idempotency.NewKey()
+	call := idempotency.WithKey(ctx, idempotency.StepKey(run, "refund-1"))
 	args := refundIn{ChargeID: "ch_123", AmountMinor: 500}
 	for range 2 {
 		res, err := cs.CallTool(call, &mcp.CallToolParams{Name: "refund", Arguments: args})
@@ -89,11 +90,13 @@ func Example() {
 }
 
 func ExampleStepKey() {
+	run := idempotency.NewKey() // made once, and saved with the run
+
 	// Name steps by intent: a restarted run sends the same keys again, and
 	// two refunds of the same amount stay two refunds.
-	first := idempotency.StepKey("run-42", "refund-1")
-	again := idempotency.StepKey("run-42", "refund-1")
-	second := idempotency.StepKey("run-42", "refund-2")
+	first := idempotency.StepKey(run, "refund-1")
+	again := idempotency.StepKey(run, "refund-1")
+	second := idempotency.StepKey(run, "refund-2")
 	fmt.Println(first == again, first == second)
 	// Output: true false
 }
