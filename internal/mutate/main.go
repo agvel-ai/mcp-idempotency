@@ -1,0 +1,170 @@
+// Command mutate breaks the library on purpose, one guarantee at a time, and
+// checks that a test notices. Run it from the root of the module:
+//
+//	go run ./internal/mutate
+//
+// It changes no files: each broken version is given to the compiler as an
+// overlay. Mutants that need PostgreSQL are left out unless
+// IDEMPOTENCY_TEST_POSTGRES is set.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+type mutant struct {
+	name     string // what no longer holds
+	file     string
+	old, new string // old must occur exactly once
+	pkg, run string // the tests that should fail
+}
+
+const sqlite, pg = "./sqlitestore", "./postgresstore"
+
+var mutants = []mutant{
+	{"a vanished one-shot call is run again", "server.go",
+		"	if c.opts.Check == nil {\n		stopRenewing()", "	if c.opts.Check == nil {\n		return nil, nil, false\n	}\n	if c.opts.Check == nil {\n		stopRenewing()", ".", "EveryInterleaving"},
+	{"a handler error frees the key", "server.go", "err != nil && !refused(err):", "false:", ".", "HandlerError|JSONRPCError"},
+	{"a stored result is not replayed but run again", "server.go", "if rec.State == Acquired {", "if rec.State == Acquired || rec.State == Done {", ".", "EveryInterleaving|Replay"},
+	{"a key can be used with other arguments", "server.go", "if !fingerprintMatches(rec.Fingerprint, c.fp) {", "if false {", ".", "KeyConflict"},
+	{"callers share keys", "server.go", `fmt.Sprintf("%d:%s|%s", len(scope), scope, key)`, `fmt.Sprintf("%d%s|%s", 0, "", key)`, ".", "Scope|StatusTool"},
+	{"the lease is not renewed", "server.go", "err := c.store.Extend(sctx, c.storeKey, token, c.opts.Lease)", "err := sctx.Err()", ".", "LeaseRenewed"},
+	{"a handler that lost its key goes on", "server.go", "cancelHandler(ErrLeaseLost)", "_ = ErrLeaseLost", ".", "LeaseLoss"},
+	{"an unsure check runs the tool", "server.go", "case err == nil && v.Finding == DidNotHappen:", "case v.Finding != Happened:", ".", "EveryInterleaving|TestCheck"},
+	{"the tool runs after a check outlasted the lease", "server.go", `		err := c.persist(ctx, func(ctx context.Context) error {
+			return c.store.Extend(ctx, c.storeKey, rec.Token, c.opts.Lease)
+		})
+		if err != nil {`, "		err := error(nil)\n		if err != nil {", ".", "CheckOutlasts"},
+	{"a late call settles the outcome of another", "server.go", "return strconv.AppendUint(bytes.Clone(unknownPrefix), fence, 10)", "return strconv.AppendUint(bytes.Clone(unknownPrefix), 0, 10)", ".", "LateFinish"},
+	{"a late call does not settle its own outcome", "server.go", "errors.Is(err, ErrNotHolder) && c.runsOnce()", "false && c.runsOnce()", ".", "LateFinish"},
+	{"an expired key is run", "server.go", "case age > c.opts.TTL-skew:", "case false:", ".", "OldKey"},
+	{"a key is trusted up to the very end of its record", "server.go", "case age > c.opts.TTL-skew:", "case age > c.opts.TTL:", ".", "OldKey"},
+	{"a key from the future is run", "server.go", "case age < -skew && c.opts.RequireTimedKeys:", "case false:", ".", "RequireTimedKeys"},
+	{"a failed tool's writes are committed", "tx.go", "err := tx.Undo(sctx)", "err := sctx.Err()", ".", "TransactionalTool"},
+	{"an unconfirmed commit is reported as rolled back", "tx.go", "case errors.Is(err, ErrRolledBack):", "case errors.Is(err, err):", ".", "TransactionalTool|EveryInterleaving"},
+	{"an unconfirmed commit is reported as done", "tx.go", "	case err == nil:\n		c.event(outcome)", "	case !errors.Is(err, ErrRolledBack):\n		c.event(outcome)", ".", "TransactionalTool"},
+	{"a transaction stays open after a panic", "tx.go", "defer tx.Rollback() // also when the handler panics", "", ".", "TransactionalTool"},
+	{"the status tool shows other callers' calls", "status.go", "rec, err := store.Lookup(ctx, storeKey(s, in.Key))", `rec, err := store.Lookup(ctx, storeKey("alice", in.Key))`, ".", "StatusTool"},
+	{"the client retries a server that does not deduplicate", "client.go", "safe := tr.idempotent || dedupes", "safe := true", ".", "NotRetriedWithoutDedupe"},
+	{"the client sends a new key with every attempt", "client.go", "		res, err := next(actx, method, req)", "		if p, ok := req.GetParams().(*mcp.CallToolParams); ok && key != \"\" {\n			p.Meta[MetaKey] = NewKey()\n		}\n		res, err := next(actx, method, req)", ".", "LostResponse|ExactlyOnce"},
+	{"a late error hides an earlier attempt", "client.go", "if !unknown && open && !settles(res, err, dedupes) {", "if false {", ".", "LateError"},
+	{"memory: a lapsed key looks new", "store.go", "rec.TakenOver, rec.Vanished = true, r.fence", "_ = r.fence", "./storetest", "."},
+	{"memory: a stale holder can finish", "store.go", "if r == nil || r.done || r.token != token {", "if r == nil || r.done {", "./storetest", "."},
+	{"memory: a resolve overwrites whatever is there", "store.go", "if r == nil || !r.done || !bytes.Equal(r.result, old) {", "if r == nil || !r.done {", "./storetest", "."},
+
+	{"sqlite: the tool's writes outlive a rolled back transaction", "sqlitestore/sqlitestore.go", "return 1 // turns the commit into a rollback", "return 0", sqlite, "InterruptedWrite"},
+	{"sqlite: fences start again", "sqlitestore/sqlitestore.go", "INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER PRIMARY KEY", sqlite, "TestStore"},
+	{"sqlite: a stale holder can finish", "sqlitestore/sqlitestore.go", "UPDATE idempotency_keys SET done = 1, result = ?, until = ?, forget_at = ? WHERE key = ? AND token = ? AND done = 0", "UPDATE idempotency_keys SET done = 1, result = ?, until = ?, forget_at = ? WHERE key = ? AND ? <> '' AND done = 0", sqlite, "TestStore"},
+	{"sqlite: a lookup misses a running transaction", "sqlitestore/sqlitestore.go", "if err == nil && rec.State == idempotency.Free {", "if false {", sqlite, "TestTxStore"},
+	{"sql: the end of the request ends the transaction", "internal/sqltx/sqltx.go", "context.WithCancel(context.WithoutCancel(ctx))", "context.WithCancel(ctx)", sqlite, "TestTxStore"},
+	{"sql: a rolled back tool is reported as done", "internal/sqltx/sqltx.go", "	case committed:\n		return nil", "	case committed || true:\n		return nil", sqlite, "TestTxStore"},
+	{"kill: the claim is committed before the effect", "sqlitestore/sqlitestore.go", "	rec, err = claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)", "	rec, err = claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)\n	tx.Commit()", "./internal/killtest", "KilledAtEachPoint/sqlite/transfer"},
+
+	{"postgres: two calls can claim a key at once", "postgresstore/postgresstore.go", "	if !locked {", "	if false {", pg, "TestStore|TestTxStore"},
+	{"postgres: a lookup misses a running transaction", "postgresstore/postgresstore.go", "			if !free {", "			if false {", pg, "TestTxStore"},
+	{"postgres: another call's commit counts as this one's", "postgresstore/postgresstore.go", "if err != nil || r.token != rec.Token {", "if err != nil {", pg, "Stalled"},
+	{"postgres: a stalled transaction holds its key for good", "postgresstore/postgresstore.go", "min(max(lease.Milliseconds(), 1), math.MaxInt32)", "min(0, math.MaxInt32)", pg, "Stalled"},
+	{"postgres: a lost answer to a commit is not looked up", "postgresstore/postgresstore.go", "			committed = true\n", "", pg, "TestTxStore"},
+	{"postgres: expired rows pile up", "postgresstore/postgresstore.go", "		return s.sweep(ctx, tx)\n	}\n	c.Settle", "		return nil\n	}\n	c.Settle", pg, "Swept"},
+}
+
+func main() {
+	dir, err := os.MkdirTemp("", "mutate")
+	if err != nil {
+		fail(err)
+	}
+	defer os.RemoveAll(dir)
+	havePG := os.Getenv("IDEMPOTENCY_TEST_POSTGRES") != ""
+
+	results := make([]string, len(mutants))
+	slots := make(chan struct{}, max(runtime.NumCPU()/3, 1))
+	var wg sync.WaitGroup
+	for i, m := range mutants {
+		if m.pkg == pg && !havePG {
+			results[i] = "left out"
+			continue
+		}
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			results[i] = try(m, filepath.Join(dir, fmt.Sprint(i)))
+		})
+	}
+	wg.Wait()
+
+	missed := 0
+	fmt.Println("| broken on purpose | noticed by |\n|---|---|")
+	for i, m := range mutants {
+		fmt.Printf("| %s | %s |\n", m.name, results[i])
+		if strings.HasPrefix(results[i], "NOT") {
+			missed++
+		}
+	}
+	if missed > 0 {
+		fail(fmt.Errorf("%d mutants went unnoticed", missed))
+	}
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "mutate:", err)
+	os.Exit(1)
+}
+
+var failed = regexp.MustCompile(`(?m)^--- FAIL: (\S+)`)
+
+func try(m mutant, tmp string) string {
+	src, err := os.ReadFile(m.file)
+	if err != nil {
+		return "NOT TRIED: " + err.Error()
+	}
+	if n := strings.Count(string(src), m.old); n != 1 {
+		return fmt.Sprintf("NOT TRIED: the text to change occurs %d times", n)
+	}
+	abs, err := filepath.Abs(m.file)
+	if err != nil {
+		return "NOT TRIED: " + err.Error()
+	}
+	overlay, _ := json.Marshal(map[string]any{"Replace": map[string]string{abs: tmp + ".go"}})
+	if err := os.WriteFile(tmp+".go", []byte(strings.Replace(string(src), m.old, m.new, 1)), 0o600); err != nil {
+		return "NOT TRIED: " + err.Error()
+	}
+	if err := os.WriteFile(tmp+".json", overlay, 0o600); err != nil {
+		return "NOT TRIED: " + err.Error()
+	}
+	if out, err := exec.Command("go", "test", "-overlay", tmp+".json", "-run", "^$", m.pkg).CombinedOutput(); err != nil {
+		return "NOT TRIED: does not build: " + firstLine(out)
+	}
+	out, err := exec.Command("go", "test", "-overlay", tmp+".json", "-count=1", "-vet=off",
+		"-timeout", (50 * time.Second).String(), "-run", m.run, m.pkg).CombinedOutput()
+	switch names := failed.FindAllStringSubmatch(string(out), 3); {
+	case err == nil:
+		return "NOT NOTICED"
+	case len(names) > 0:
+		var list []string
+		for _, n := range names {
+			list = append(list, "`"+n[1]+"`")
+		}
+		return strings.Join(list, ", ")
+	case strings.Contains(string(out), "test timed out"):
+		return "`" + m.run + "` (never ends)"
+	}
+	return "`" + m.run + "` (" + firstLine(out) + ")"
+}
+
+func firstLine(out []byte) string {
+	for l := range strings.Lines(string(out)) {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			return l
+		}
+	}
+	return "no output"
+}

@@ -39,3 +39,5 @@ jobs:
         env:
           EXPLORE: full
       - run: go test -count=1 -run 'Kill|Contract' -v ./internal/killtest
+      - run: go run ./internal/mutate
+        if: matrix.postgres == '18'

@@ -331,6 +331,7 @@ func TestKilledWithoutLibrary(t *testing.T) {
 				if _, err := cs.CallTool(t.Context(), params(tool, "o1", "")); err == nil {
 					t.Fatal("the first call got an answer")
 				}
+				<-first.done // or the balancer may still send the next call there
 				if _, err := cs.CallTool(t.Context(), params(tool, "o1", "")); err != nil {
 					t.Fatal(err)
 				}
@@ -440,6 +441,7 @@ func TestLostResponseContract(t *testing.T) {
 				if _, err := cs.CallTool(ctx, params(tool, "o1", key)); err == nil {
 					t.Fatal("the first response was not lost")
 				}
+				<-first.done
 				check := func(cs *mcp.ClientSession) (digest string) {
 					t.Helper()
 					// A1, A4: an identical retry gets the first outcome.

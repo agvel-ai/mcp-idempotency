@@ -280,6 +280,28 @@ func TestCheck(t *testing.T) {
 	})
 }
 
+// While a call checks on an earlier one, its own lease runs out and another call
+// takes the key. It must not run the tool then.
+func TestCheckOutlastsLease(t *testing.T) {
+	s := NewMemoryStore()
+	d := &direct{t: t, store: s, tool: func(context.Context) (mcp.Result, error) { return nil, errors.New("partway") }}
+	d.opts.Check = func(ctx context.Context, _ *mcp.CallToolRequest, _ CallInfo) (Verdict, error) {
+		sk := storeKey("single-tenant", "k")
+		expireHold(t, s, sk)
+		fp, _ := Fingerprint("charge", nil)
+		if r, _ := s.Acquire(ctx, sk, fp, time.Minute, time.Hour); !r.TakenOver {
+			t.Fatalf("%+v", r)
+		}
+		return Verdict{Finding: DidNotHappen}, nil
+	}
+	d.call("k")
+	_, err := d.call("k")
+	wantCode(t, err, CodeInProgress)
+	if d.runs.Load() != 1 {
+		t.Fatalf("%d runs", d.runs.Load())
+	}
+}
+
 func failFirstComplete(s *MemoryStore) *failsOnce { return &failsOnce{MemoryStore: s} }
 
 // failsOnce cannot store its first result, and that hold lapses at once.
