@@ -5,6 +5,7 @@ package filestore_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,14 +31,18 @@ type fact struct {
 
 // facts are those that no later call has begun to change.
 type facts struct {
-	mu   sync.Mutex
-	told map[string]fact
+	mu    sync.Mutex
+	told  map[string]fact
+	keys  map[string]bool // all that were ever used
+	fence uint64          // the highest that anyone was told of
 }
+
+func newFacts() *facts { return &facts{told: map[string]fact{}, keys: map[string]bool{}} }
 
 func (f *facts) tell(key string, v fact) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.told[key] = v
+	f.told[key], f.keys[key] = v, true
 }
 
 func (f *facts) forget(key string) {
@@ -62,111 +66,212 @@ func check(t *testing.T, s *filestore.Store, told map[string]fact) {
 	}
 }
 
-// Whatever a caller has been told must still be so after a power cut, which
-// leaves what was synced and any part of what was written since.
+func noSync(*os.File) error { return nil }
+
+var errKilled = errors.New("killed")
+
+// disk knows what of a store's directory is on disk, and what only the system has.
+type disk struct {
+	t    *testing.T
+	dir  string
+	f    *facts
+	rng  *rand.Rand
+	mu   sync.Mutex
+	left int  // syncs until the process is killed
+	dead bool // it has been
+
+	synced map[string][]byte // contents
+	listed map[string]bool   // names in the directory
+
+	cuts, torn, deleted, kills int
+}
+
+func newDisk(t *testing.T, seed uint64) *disk {
+	return &disk{
+		t: t, dir: filepath.Join(t.TempDir(), "keys"), f: newFacts(), rng: rand.New(rand.NewPCG(1, seed)),
+		synced: map[string][]byte{}, listed: map[string]bool{},
+	}
+}
+
+func (d *disk) read() map[string][]byte {
+	files := map[string][]byte{}
+	paths, _ := filepath.Glob(filepath.Join(d.dir, "*.log"))
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			d.t.Error(err)
+		}
+		files[filepath.Base(p)] = b
+	}
+	return files
+}
+
+func (d *disk) write(files map[string][]byte) (dir string) {
+	dir = filepath.Join(d.t.TempDir(), "keys")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		d.t.Error(err)
+	}
+	for name, b := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			d.t.Error(err)
+		}
+	}
+	return dir
+}
+
+// sync is what the store calls. No one else writes while it runs. Each time, the power
+// is cut in a copy, and sometimes the process is killed instead of the sync.
+func (d *disk) sync(file *os.File) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.dead {
+		return errKilled
+	}
+	now := d.read()
+	d.cut(now)
+	d.cut(now)
+	if d.left--; d.left == 0 {
+		// What was written stays, but nothing says that it is on disk.
+		d.dir, d.dead = d.write(now), true
+		d.kills++
+		return errKilled
+	}
+	if info, err := file.Stat(); err != nil {
+		d.t.Error(err)
+	} else if !info.IsDir() {
+		d.synced[filepath.Base(file.Name())] = now[filepath.Base(file.Name())]
+	} else if file.Name() == d.dir {
+		for name := range d.listed {
+			if _, ok := now[name]; !ok {
+				d.deleted++
+			}
+		}
+		clear(d.listed)
+		for name := range now {
+			d.listed[name] = true
+		}
+	}
+	return nil
+}
+
+// cut starts a store on what a power cut may leave.
+func (d *disk) cut(now map[string][]byte) {
+	d.cuts++
+	d.f.mu.Lock()
+	told, fence := maps.Clone(d.f.told), d.f.fence
+	d.f.mu.Unlock()
+	left := map[string][]byte{}
+	names := maps.Clone(d.listed)
+	for name := range now {
+		names[name] = true
+	}
+	for name := range names {
+		next, exists := now[name]
+		if (!exists || !d.listed[name]) && d.rng.IntN(2) == 0 {
+			continue // this change of the directory was, or was not, on disk
+		}
+		old := d.synced[name]
+		if !exists || bytes.Equal(old, next) {
+			left[name] = old
+			continue
+		}
+		// Of what changed, some sectors, in any order.
+		d.torn++
+		lo, hi := min(len(old), len(next)), max(len(old), len(next))
+		b := make([]byte, lo+d.rng.IntN(hi-lo+1))
+		new := d.rng.IntN(4) // mostly old, or mostly new
+		for at := 0; at < len(b); at += 512 {
+			from := old
+			if d.rng.IntN(4) <= new {
+				from = next
+			}
+			if at < len(from) {
+				copy(b[at:min(at+512, len(b))], from[at:])
+			}
+		}
+		left[name] = b
+	}
+	dir := d.write(left)
+	// Twice, since the first start repairs the log and writes to it.
+	for i := range 2 {
+		s, err := filestore.OpenWith(dir, noSync)
+		if err != nil {
+			d.t.Errorf("after a power cut: %v", err)
+			return
+		}
+		check(d.t, s, told)
+		key := fmt.Sprint("after ", i)
+		r, err := s.Acquire(d.t.Context(), key, "fp", time.Minute, time.Hour)
+		if err != nil || r.Fence <= fence {
+			d.t.Errorf("fence %d after %d (%v)", r.Fence, fence, err)
+		}
+		told[key], fence = fact{state: idempotency.InFlight}, r.Fence
+		s.Close()
+	}
+}
+
+// Whatever a caller has been told must still be so after a power cut, which leaves
+// what was synced and any part of what was written since. That includes what a process
+// tells which was started after another was killed, and found what that one had written.
 func TestPowerCut(t *testing.T) {
 	defer filestore.SetSegmentSize(1 << 10)()
-	dir := filepath.Join(t.TempDir(), "keys")
-	s := open(t, dir)
-	f := &facts{told: map[string]fact{}}
-	rng := rand.New(rand.NewPCG(1, 2))
-	read := func() map[string][]byte {
-		files := map[string][]byte{}
-		paths, _ := filepath.Glob(filepath.Join(dir, "*.log"))
-		for _, p := range paths {
-			b, err := os.ReadFile(p)
-			if err != nil {
-				t.Error(err)
+	cuts, torn, deleted, kills := 0, 0, 0, 0
+	for seed := range uint64(6) {
+		d := newDisk(t, seed)
+		for round := range 9 {
+			d.left, d.dead = 1+d.rng.IntN(30), false
+			s, err := filestore.OpenWith(d.dir, d.sync)
+			if err == nil {
+				err = d.work(s, round)
+				s.Close()
 			}
-			files[filepath.Base(p)] = b
+			if err != nil && !d.dead {
+				t.Fatalf("round %d: %v", round, err)
+			}
+			if t.Failed() {
+				return
+			}
 		}
-		return files
+		cuts, torn, deleted, kills = cuts+d.cuts, torn+d.torn, deleted+d.deleted, kills+d.kills
 	}
-	synced, listed := map[string][]byte{}, map[string]bool{} // contents, and names in the directory
-	images, deleted, torn := 0, 0, 0
-	// No one else writes while a sync runs.
-	s.SetSync(func(file *os.File) error {
-		told, now := f.all(), read()
-		image := filepath.Join(t.TempDir(), "keys")
-		if err := os.Mkdir(image, 0o700); err != nil {
-			t.Error(err)
-		}
-		names := maps.Clone(listed)
-		for name := range now {
-			names[name] = true
-		}
-		for name := range names {
-			_, exists := now[name]
-			if (!exists || !listed[name]) && rng.IntN(2) == 0 {
-				continue // this change of the directory was, or was not, on disk
-			}
-			b := slices.Clone(synced[name])
-			if rest := now[name]; len(rest) > len(b) && rng.IntN(4) > 0 {
-				// Some of the new sectors, in any order.
-				torn++
-				b = append(b, make([]byte, rng.IntN(len(rest)-len(b)+1))...)
-				for at := len(synced[name]); at < len(b); {
-					end := min(at/512*512+512, len(b))
-					if rng.IntN(3) > 0 {
-						copy(b[at:end], rest[at:end])
-					}
-					at = end
-				}
-			}
-			if err := os.WriteFile(filepath.Join(image, name), b, 0o600); err != nil {
-				t.Error(err)
-			}
-		}
-		images++
-		// Twice, since the first start repairs the log and writes to it.
-		for i := range 2 {
-			restarted, err := filestore.Open(image)
-			if err != nil {
-				t.Errorf("after a power cut: %v", err)
-				break
-			}
-			check(t, restarted, told)
-			key := fmt.Sprint("after ", i)
-			if _, err := restarted.Acquire(t.Context(), key, "fp", time.Minute, time.Hour); err != nil {
-				t.Error(err)
-			}
-			told[key] = fact{state: idempotency.InFlight}
-			restarted.Close()
-		}
-		// Now the sync is over.
-		if info, err := file.Stat(); err != nil {
-			t.Error(err)
-		} else if info.IsDir() {
-			for name := range listed {
-				if _, ok := now[name]; !ok {
-					deleted++
-				}
-			}
-			clear(listed)
-			for name := range now {
-				listed[name] = true
-			}
-		} else {
-			synced[filepath.Base(file.Name())] = now[filepath.Base(file.Name())]
-		}
-		return nil
-	})
+	t.Logf("%d power cuts, %d files with a part of a write, %d files deleted, %d kills", cuts, torn, deleted, kills)
+	if cuts < 500 || torn < 200 || deleted < 20 || kills < 20 {
+		t.Error("too little was tried")
+	}
+}
 
-	ctx := t.Context()
+func (d *disk) work(s *filestore.Store, round int) error {
+	ctx, f := d.t.Context(), d.f
+	told := f.all()
+	for key := range f.keys {
+		r, err := s.Lookup(ctx, key)
+		if err != nil {
+			return err
+		}
+		got := fact{r.State, string(r.Result)}
+		if want, ok := told[key]; ok && got != want {
+			d.t.Errorf("%s: %v, but a caller was told %v", key, got, want)
+		}
+		f.tell(key, got)
+	}
 	var wg sync.WaitGroup
-	for w := range 6 {
+	errs := make([]error, 6)
+	for w := range errs {
 		wg.Go(func() {
-			for i := range 24 {
-				key := fmt.Sprint(w, "-", i)
+			for i := range 8 {
+				key := fmt.Sprint(round, "-", w, "-", i)
 				ttl := time.Hour
-				if i%4 == 3 || i < 12 {
-					ttl = time.Millisecond // so that segments get old, and holds are lost
+				if i%4 == 3 || round < 5 {
+					ttl = time.Millisecond // so that files get old, and holds are lost
 				}
 				r, err := s.Acquire(ctx, key, "fp", ttl, 0)
 				if err != nil {
-					t.Error(err)
+					errs[w] = err
 					return
 				}
+				f.mu.Lock()
+				f.fence = max(f.fence, r.Fence)
+				f.mu.Unlock()
 				if ttl == time.Hour {
 					f.tell(key, fact{state: idempotency.InFlight})
 				}
@@ -176,27 +281,118 @@ func TestPowerCut(t *testing.T) {
 				case 0, 3:
 					f.forget(key)
 					err = s.Complete(ctx, key, r.Token, []byte(result), ttl)
-					if ttl == time.Hour {
+					if err == nil && ttl == time.Hour {
 						f.tell(key, fact{idempotency.Done, result})
 					}
 				case 1:
 					f.forget(key)
-					err = s.Release(ctx, key, r.Token)
-					if err == nil {
+					if err = s.Release(ctx, key, r.Token); err == nil {
 						f.tell(key, fact{state: idempotency.Free})
 					}
 				}
 				if err != nil && (ttl == time.Hour || err != idempotency.ErrNotHolder) {
-					t.Error(err)
+					errs[w] = err
+					return
 				}
 			}
 		})
 	}
 	wg.Wait()
-	t.Logf("%d power cuts, %d with a part of a write, %d segments deleted", images, torn, deleted)
-	if images < 50 || torn < 20 || deleted < 2 {
-		t.Error("too little was tried")
+	return errors.Join(errs...)
+}
+
+// A process that is killed while it deletes files leaves it to the next one to make
+// that last, before that one deletes more. Or the first could come back without the rest.
+func TestKilledWhileDeleting(t *testing.T) {
+	defer filestore.SetSegmentSize(1)() // a file for each block
+	d := newDisk(t, 0)
+	s, err := filestore.OpenWith(d.dir, d.sync)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for i, lease := range []time.Duration{time.Second, time.Second, time.Hour} {
+		if _, err := s.Acquire(t.Context(), fmt.Sprint(i), "fp", lease, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Second)
+	s.SetSync(func(f *os.File) error {
+		if len(d.read()) < len(d.listed) {
+			d.left = 1
+		}
+		return d.sync(f)
+	})
+	if _, err := s.Acquire(t.Context(), "last", "fp", time.Hour, 0); err != nil || !d.dead {
+		t.Fatalf("not killed (%v)", err)
+	}
+	s.Close()
+	d.dead = false
+	s, err = filestore.OpenWith(d.dir, func(f *os.File) error {
+		for range 20 {
+			d.cut(d.read())
+		}
+		return d.sync(f)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if d.deleted < 2 {
+		t.Errorf("%d files deleted", d.deleted)
+	}
+}
+
+// If the process ends right after it made the directory, the next one has to see to
+// it that the directory lasts.
+func TestNewDirectoryLasts(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "keys")
+	if _, err := filestore.OpenWith(dir, func(*os.File) error { return errKilled }); !errors.Is(err, errKilled) {
+		t.Fatal(err)
+	}
+	synced := map[string]bool{}
+	s, err := filestore.OpenWith(dir, func(f *os.File) error { synced[f.Name()] = true; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if !synced[parent] {
+		t.Errorf("synced only %v", synced)
+	}
+}
+
+// A call that is told it did not get the key, as the store is closing, must not leave
+// it taken.
+func TestCloseDuringCalls(t *testing.T) {
+	refused := 0
+	for round := range 40 {
+		dir := filepath.Join(t.TempDir(), "keys")
+		s := open(t, dir)
+		var wg sync.WaitGroup
+		failed := make([]string, 32)
+		for w := range failed {
+			wg.Go(func() {
+				for i := 0; failed[w] == ""; i++ {
+					key := fmt.Sprint(w, "-", i)
+					if _, err := s.Acquire(t.Context(), key, "fp", time.Minute, time.Hour); err != nil {
+						failed[w] = key
+					}
+				}
+			})
+		}
+		time.Sleep(time.Duration(round) * 500 * time.Microsecond)
+		s.Close()
+		wg.Wait()
+		s = open(t, dir)
+		for _, key := range failed {
+			refused++
+			if r, err := s.Lookup(t.Context(), key); err != nil || r.State != idempotency.Free {
+				t.Errorf("%s: %v (%v)", key, r.State, err)
+			}
+		}
+		s.Close()
+	}
+	t.Logf("%d calls refused", refused)
 }
 
 // history writes a log of several blocks to a new directory, and returns the facts
@@ -205,7 +401,7 @@ func history(t *testing.T) (dir string, after []map[string]fact) {
 	t.Helper()
 	dir = filepath.Join(t.TempDir(), "keys")
 	s := open(t, dir)
-	f := &facts{told: map[string]fact{}}
+	f := newFacts()
 	for i := range 6 {
 		key := fmt.Sprint("k", i)
 		r, err := s.Acquire(t.Context(), key, "fp", time.Hour, time.Hour)
@@ -302,7 +498,7 @@ func TestSegments(t *testing.T) {
 		paths, _ := filepath.Glob(filepath.Join(dir, "*.log"))
 		return paths
 	}
-	f := &facts{told: map[string]fact{}}
+	f := newFacts()
 	var fence uint64
 	fill := func(n int) {
 		t.Helper()
@@ -358,7 +554,7 @@ func TestOldKeysAreForgotten(t *testing.T) {
 	defer filestore.SetSegmentSize(1 << 10)()
 	dir := filepath.Join(t.TempDir(), "keys")
 	s := open(t, dir)
-	s.SetSync(func(*os.File) error { return nil })
+	s.SetSync(noSync)
 	keys, files := 0, 0
 	for i := range 5000 {
 		if _, err := s.Acquire(t.Context(), fmt.Sprint(i), "fp", 0, 0); err != nil {
@@ -546,6 +742,85 @@ func TestDoneWaitsForTheDisk(t *testing.T) {
 	}
 }
 
+// Nor must anyone hear of a key that a power cut would make free again, or of a free
+// one that it would bring back.
+func TestLookupWaitsForTheDisk(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys"))
+	ctx := context.Background()
+	r, err := s.Acquire(ctx, "released", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, change := range map[string]func(){
+		"taken":    func() { s.Acquire(ctx, "taken", "fp", time.Minute, time.Hour) },
+		"released": func() { s.Release(ctx, "released", r.Token) },
+	} {
+		began, end := make(chan struct{}, 9), make(chan struct{})
+		s.SetSync(func(*os.File) error { began <- struct{}{}; <-end; return nil })
+		var wg sync.WaitGroup
+		wg.Go(change)
+		<-began
+		told := make(chan idempotency.Record, 1)
+		wg.Go(func() { r, _ := s.Lookup(ctx, key); told <- r })
+		select {
+		case r := <-told:
+			t.Errorf("%s: told %v with fence %d before the sync was over", key, r.State, r.Fence)
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(end)
+		wg.Wait()
+	}
+}
+
+// A caller whose change is on disk is told so, even if the store is closed before the
+// caller looks.
+func TestCloseWhileWaiting(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys"))
+	began, end := make(chan struct{}), make(chan struct{})
+	first := true
+	s.SetSync(func(*os.File) error {
+		if first {
+			first = false
+			close(began)
+			<-end
+		}
+		return nil
+	})
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if _, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour); err != nil {
+			t.Error(err)
+		}
+	})
+	<-began
+	wg.Go(func() { s.Close() })
+	time.Sleep(100 * time.Millisecond)
+	wg.Go(func() { // waits for the same change, behind Close
+		if r, err := s.Lookup(ctx, "k"); err != nil || r.State != idempotency.InFlight {
+			t.Errorf("%v (%v)", r.State, err)
+		}
+	})
+	time.Sleep(100 * time.Millisecond)
+	close(end)
+	wg.Wait()
+}
+
+// After a failed sync, some systems hold what they could not write for written. So the
+// next process has to write the last block again.
+func TestLastBlockIsWrittenAgain(t *testing.T) {
+	dir, _ := history(t)
+	paths, _ := filepath.Glob(filepath.Join(dir, "*.log"))
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(paths[0], past, past); err != nil {
+		t.Fatal(err)
+	}
+	open(t, dir)
+	if info, err := os.Stat(paths[0]); err != nil || !info.ModTime().After(past.Add(time.Minute)) {
+		t.Errorf("last written %v (%v)", info.ModTime(), err)
+	}
+}
+
 // While one sync runs, everyone else can write, and one more serves them all.
 func TestCallsShareSyncs(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "keys"))
@@ -579,7 +854,6 @@ func TestLikeMemoryStore(t *testing.T) {
 	defer filestore.SetSegmentSize(4 << 10)()
 	dir := filepath.Join(t.TempDir(), "keys")
 	s := open(t, dir)
-	noSync := func(*os.File) error { return nil }
 	s.SetSync(noSync)
 	model := idempotency.NewMemoryStore()
 	ctx := t.Context()

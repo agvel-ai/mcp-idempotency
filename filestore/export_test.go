@@ -4,6 +4,9 @@ package filestore
 
 import "os"
 
+// OpenWith is Open with something else to sync files and directories.
+func OpenWith(dir string, sync func(*os.File) error) (*Store, error) { return open(dir, sync) }
+
 // SetSync replaces what syncs a file. Call it before using s.
 func (s *Store) SetSync(sync func(*os.File) error) { s.syncFile = sync }
 

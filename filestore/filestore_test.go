@@ -30,6 +30,14 @@ func TestStore(t *testing.T) {
 	})
 }
 
+// The same with a file for each change, so that no two are in the same place by chance.
+func TestStoreInManyFiles(t *testing.T) {
+	t.Cleanup(filestore.SetSegmentSize(1))
+	storetest.Run(t, func(t *testing.T) idempotency.Store {
+		return open(t, filepath.Join(t.TempDir(), "keys"))
+	})
+}
+
 func BenchmarkStore(b *testing.B) {
 	s := open(b, filepath.Join(b.TempDir(), "keys"))
 	i := 0

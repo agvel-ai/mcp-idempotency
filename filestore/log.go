@@ -86,8 +86,9 @@ func (g *segment) number() uint64 {
 	return n
 }
 
-// put adds an entry for key to the next block. The caller holds s.mu.
-func (s *Store) put(key string, r *record, result []byte) {
+// put adds an entry for key to the next block, whose number it returns. The caller
+// holds s.mu.
+func (s *Store) put(key string, r *record, result []byte) uint64 {
 	seg := s.segs[len(s.segs)-1]
 	kind := byte(entryHeld)
 	if r.done {
@@ -105,11 +106,13 @@ func (s *Store) put(key string, r *record, result []byte) {
 	s.block = b
 	r.block = s.seq
 	seg.forget = max(seg.forget, r.forget)
+	return s.seq
 }
 
-// delete adds an entry to the next block that key is free. The caller holds s.mu.
-func (s *Store) delete(key string) {
+// delete does the same with an entry that key is free.
+func (s *Store) delete(key string) uint64 {
 	s.block = appendString(append(s.block, entryDelete), key)
+	return s.seq
 }
 
 func appendString[T string | []byte](b []byte, v T) []byte {
@@ -212,14 +215,10 @@ func (s *Store) deleteOld(now time.Time) error {
 	}
 }
 
-// open locks the directory and reads the log.
+// open locks the directory and reads the log. The last process may have been killed
+// before it had synced what is found here, so open does that first.
 func (s *Store) open() error {
-	switch err := os.Mkdir(s.dir, 0o700); {
-	case err == nil:
-		if err := s.syncDir(filepath.Dir(filepath.Clean(s.dir))); err != nil {
-			return err
-		}
-	case !errors.Is(err, fs.ErrExist):
+	if err := os.Mkdir(s.dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	lock, err := os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -238,6 +237,13 @@ func (s *Store) open() error {
 		return err
 	}
 	slices.Sort(paths)
+	unsure := s.dir // files may have been deleted
+	if len(paths) == 0 {
+		unsure = filepath.Dir(s.dir) // it may be new
+	}
+	if err := s.syncDir(unsure); err != nil {
+		return err
+	}
 	at := int64(fileHeader)
 	for i, path := range paths {
 		g := &segment{path: path}
@@ -272,9 +278,9 @@ var errDamaged = errors.New("the file is damaged")
 
 // read applies the blocks in a segment and returns where the next one goes.
 //
-// Only what was written last can be incomplete, because each block was synced before
-// the next was written, and nobody was told of what it says. Anything else that is
-// wrong means that keys are lost, and with them the knowledge of what has run.
+// Only the last block can be incomplete, because each was synced before the next was
+// written, and nobody was told of what it says. Anything else that is wrong means that
+// keys are lost, and with them the knowledge of what has run.
 func (s *Store) read(g *segment, last bool) (at int64, err error) {
 	b, err := os.ReadFile(g.path)
 	if err != nil {
@@ -297,6 +303,7 @@ func (s *Store) read(g *segment, last bool) (at int64, err error) {
 	}
 	s.seq = g.first - 1
 	at = fileHeader
+	start := at // of the last block
 	for at < int64(len(b)) {
 		entries, ok := readBlock(b[at:], g.salt, s.seq+1, s.seq+1)
 		if !ok {
@@ -304,6 +311,7 @@ func (s *Store) read(g *segment, last bool) (at int64, err error) {
 		}
 		s.seq++
 		s.fence = binary.LittleEndian.Uint64(b[at+16:])
+		start = at
 		at += blockHeader
 		if err := s.apply(g, entries, at); err != nil {
 			return 0, err
@@ -326,14 +334,21 @@ func (s *Store) read(g *segment, last bool) (at int64, err error) {
 		g.f = nil
 		return 0, err
 	}
+	if !last {
+		return at, nil
+	}
 	if len(rest) > 0 {
 		// Once another segment follows, it would look like damage.
 		if err := g.f.Truncate(at); err != nil {
 			return 0, err
 		}
-		return at, s.syncFile(g.f)
 	}
-	return at, nil
+	// The last block may not have been synced. If that was tried and failed, some
+	// systems take it for written all the same, unless it is written again.
+	if _, err := g.f.WriteAt(b[start:at], start); err != nil {
+		return 0, err
+	}
+	return at, s.syncFile(g.f)
 }
 
 // readBlock returns the entries of the block that b begins with, if its number is
