@@ -9,10 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"math/big"
-	"sort"
+	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -25,7 +28,7 @@ func Transform(data []byte) ([]byte, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	if _, err := dec.Token(); err == nil {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("jcs: trailing data after JSON value")
 	}
 	var buf bytes.Buffer
@@ -88,11 +91,7 @@ func encode(buf *bytes.Buffer, v any) error {
 		}
 		buf.WriteByte(']')
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool { return lessUTF16(keys[i], keys[j]) })
+		keys := slices.SortedFunc(maps.Keys(x), compareUTF16)
 		buf.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -111,18 +110,11 @@ func encode(buf *bytes.Buffer, v any) error {
 	return nil
 }
 
-// lessUTF16 orders strings by their UTF-16 code units, as RFC 8785 section
+// compareUTF16 orders strings by their UTF-16 code units, as RFC 8785 section
 // 3.2.3 requires. It differs from Go's byte order only for characters above
 // U+FFFF against characters in U+E000..U+FFFF.
-func lessUTF16(a, b string) bool {
-	ua := utf16.Encode([]rune(a))
-	ub := utf16.Encode([]rune(b))
-	for i := 0; i < len(ua) && i < len(ub); i++ {
-		if ua[i] != ub[i] {
-			return ua[i] < ub[i]
-		}
-	}
-	return len(ua) < len(ub)
+func compareUTF16(a, b string) int {
+	return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
 }
 
 const hexDigits = "0123456789abcdef"
@@ -195,18 +187,6 @@ func FormatNumber(f float64) (string, error) {
 	}
 	// Exponent form: shortest digits, "e+" or "e-", no exponent padding.
 	s := strconv.FormatFloat(f, 'e', -1, 64)
-	mant, exp, _ := cut(s, 'e')
-	sign := exp[0]
-	digits := exp[1:]
-	for len(digits) > 1 && digits[0] == '0' {
-		digits = digits[1:]
-	}
-	return mant + "e" + string(sign) + digits, nil
-}
-
-func cut(s string, sep byte) (string, string, bool) {
-	if i := bytes.IndexByte([]byte(s), sep); i >= 0 {
-		return s[:i], s[i+1:], true
-	}
-	return s, "", false
+	mant, exp, _ := strings.Cut(s, "e")
+	return mant + "e" + exp[:1] + strings.TrimLeft(exp[1:], "0"), nil
 }

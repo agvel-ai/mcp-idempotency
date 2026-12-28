@@ -141,3 +141,14 @@ func TestLargeIntegersStayDistinct(t *testing.T) {
 		t.Fatalf("2^53: %s", got)
 	}
 }
+
+func TestTrailingData(t *testing.T) {
+	for _, in := range []string{`{"a":1} {}`, `{"a":1} x`, `{"a":1}]`} {
+		if out, err := Transform([]byte(in)); err == nil {
+			t.Errorf("Transform(%q) = %q, want an error", in, out)
+		}
+	}
+	if _, err := Transform([]byte("{} \n")); err != nil {
+		t.Error(err)
+	}
+}
