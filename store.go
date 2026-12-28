@@ -5,9 +5,9 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -180,14 +180,26 @@ type MemoryStore struct {
 }
 
 type memRecord struct {
+	key         string
 	fingerprint string
-	token       string
 	fence       uint64
 	until       time.Time // lease end while held, replay end once done
 	forget      time.Time // when the record may be dropped
+	pos         int       // in the heap
 	result      []byte
 	done        bool
-	waitc       chan struct{}
+	waitc       chan struct{} // nil until someone waits
+}
+
+// token is what the holder of the key shows. No two holds have the same fence.
+func (r *memRecord) token() string { return strconv.FormatUint(r.fence, 10) }
+
+// wake tells those who wait for the key to look again.
+func (r *memRecord) wake() {
+	if r.waitc != nil {
+		close(r.waitc)
+		r.waitc = nil
+	}
 }
 
 // NewMemoryStore returns an empty MemoryStore.
@@ -207,24 +219,17 @@ func (s *MemoryStore) Len() int {
 	return len(s.records)
 }
 
-// expireLocked drops records whose time is up. Each record has exactly one
-// heap entry; one that was extended is pushed back with its new time, so the
-// work is proportional to what expires.
+// expireLocked drops records whose time is up.
 func (s *MemoryStore) expireLocked(now time.Time) {
-	for len(s.exp) > 0 && !now.Before(s.exp[0].at) {
-		e := heap.Pop(&s.exp).(expiry)
-		if s.records[e.key] != e.rec {
-			continue // replaced or released
-		}
-		if now.Before(e.rec.forget) {
-			heap.Push(&s.exp, expiry{at: e.rec.forget, key: e.key, rec: e.rec})
-			continue
-		}
-		if !e.rec.done {
-			close(e.rec.waitc)
-		}
-		delete(s.records, e.key)
+	for len(s.exp) > 0 && !now.Before(s.exp[0].forget) {
+		s.dropLocked(s.exp[0])
 	}
+}
+
+func (s *MemoryStore) dropLocked(r *memRecord) {
+	heap.Remove(&s.exp, r.pos)
+	delete(s.records, r.key)
+	r.wake()
 }
 
 // Acquire implements [Store].
@@ -249,23 +254,22 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease,
 			return Record{}, ErrStoreFull
 		}
 	} else {
-		close(r.waitc) // wake the old holder's waiters
+		s.dropLocked(r)
 	}
 	s.fence++
 	nr := &memRecord{
+		key:         key,
 		fingerprint: fingerprint,
-		token:       rand.Text(),
 		fence:       s.fence,
 		until:       now.Add(lease),
 		forget:      now.Add(lease).Add(keep),
-		waitc:       make(chan struct{}),
 	}
 	if s.records == nil {
 		s.records = map[string]*memRecord{}
 	}
 	s.records[key] = nr
-	heap.Push(&s.exp, expiry{at: nr.forget, key: key, rec: nr})
-	rec := Record{State: Acquired, Fingerprint: fingerprint, Token: nr.token, Fence: nr.fence, Now: now}
+	heap.Push(&s.exp, nr)
+	rec := Record{State: Acquired, Fingerprint: fingerprint, Token: nr.token(), Fence: nr.fence, Now: now}
 	if r != nil {
 		rec.TakenOver, rec.Vanished = true, r.fence
 	}
@@ -274,7 +278,7 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease,
 
 func (s *MemoryStore) held(key, token string) (*memRecord, error) {
 	r := s.records[key]
-	if r == nil || r.done || r.token != token {
+	if r == nil || r.done || r.token() != token {
 		return nil, ErrNotHolder
 	}
 	return r, nil
@@ -291,9 +295,9 @@ func (s *MemoryStore) Extend(_ context.Context, key, token string, lease time.Du
 	end := s.now().Add(lease)
 	r.forget = r.forget.Add(end.Sub(r.until))
 	r.until = end
+	heap.Fix(&s.exp, r.pos)
 	if lease <= 0 {
-		close(r.waitc) // wake those who wait: one of them can take over
-		r.waitc = make(chan struct{})
+		r.wake() // one of those who wait can take over
 	}
 	return nil
 }
@@ -307,17 +311,12 @@ func (s *MemoryStore) Complete(_ context.Context, key, token string, result []by
 		return err
 	}
 	r.done = true
-	r.token = ""
 	r.result = bytes.Clone(result)
-	close(r.waitc)
-	s.keepUntilLocked(key, r, s.now().Add(ttl))
+	r.until = s.now().Add(ttl)
+	r.forget = r.until
+	heap.Fix(&s.exp, r.pos)
+	r.wake()
 	return nil
-}
-
-func (s *MemoryStore) keepUntilLocked(key string, r *memRecord, end time.Time) {
-	r.until, r.forget = end, end
-	// The heap entry the record already has may be due later.
-	heap.Push(&s.exp, expiry{at: end, key: key, rec: r})
 }
 
 // Release implements [Store].
@@ -328,8 +327,7 @@ func (s *MemoryStore) Release(_ context.Context, key, token string) error {
 	if err != nil {
 		return err
 	}
-	delete(s.records, key)
-	close(r.waitc)
+	s.dropLocked(r)
 	return nil
 }
 
@@ -364,15 +362,13 @@ func (s *MemoryStore) Resolve(_ context.Context, key string, old Record, result 
 		!r.done && now.Before(r.until) || !bytes.Equal(r.result, old.Result) {
 		return ErrNotHolder
 	}
-	if !r.done {
-		close(r.waitc)
-	}
 	if result == nil {
-		delete(s.records, key)
+		s.dropLocked(r)
 		return nil
 	}
-	r.done, r.token = true, ""
+	r.done = true
 	r.result, r.until = bytes.Clone(result), r.forget
+	r.wake()
 	return nil
 }
 
@@ -384,24 +380,32 @@ func (s *MemoryStore) Wait(key string) <-chan struct{} {
 	if r == nil || r.done {
 		return nil
 	}
+	if r.waitc == nil {
+		r.waitc = make(chan struct{})
+	}
 	return r.waitc
 }
 
-type expiry struct {
-	at  time.Time
-	key string
-	rec *memRecord
-}
-
-type expiryHeap []expiry
+// expiryHeap has the record to be dropped next on top.
+type expiryHeap []*memRecord
 
 func (h expiryHeap) Len() int           { return len(h) }
-func (h expiryHeap) Less(i, j int) bool { return h[i].at.Before(h[j].at) }
-func (h expiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *expiryHeap) Push(x any)        { *h = append(*h, x.(expiry)) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].forget.Before(h[j].forget) }
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].pos, h[j].pos = i, j
+}
+
+func (h *expiryHeap) Push(x any) {
+	r := x.(*memRecord)
+	r.pos = len(*h)
+	*h = append(*h, r)
+}
+
 func (h *expiryHeap) Pop() any {
 	old := *h
 	x := old[len(old)-1]
+	old[len(old)-1] = nil // or it would live on
 	*h = old[:len(old)-1]
 	return x
 }
