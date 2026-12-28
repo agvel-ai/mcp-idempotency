@@ -89,7 +89,7 @@ var mutants = []mutant{
 	{"postgres: another call's commit counts as this one's", "postgresstore/postgresstore.go", "if r.token != rec.Token {", "if false {", pg, "Stalled"},
 	{"postgres: a stalled transaction holds its key for good", "postgresstore/postgresstore.go", "min(max(d.Milliseconds(), 1), math.MaxInt32)", "min(0, math.MaxInt32)", pg, "Stalled"},
 	{"postgres: a lost answer to a commit is not looked up", "postgresstore/postgresstore.go", "			committed = true\n", "", pg, "TestTxStore|LostAnswer"},
-	{"postgres: a lost answer to a claim leaves the key held", "postgresstore/postgresstore.go", "if r.token == token {", "if false {", pg, "LostAnswer"},
+	{"postgres: a lost answer to a claim leaves the key held", "postgresstore/postgresstore.go", "if r.token == was.Token {", "if false {", pg, "LostAnswer"},
 	{"postgres: a quick claim ignores a running transaction", "postgresstore/postgresstore.go", "WHERE pg_try_advisory_xact_lock($6)", "WHERE $6::bigint IS NOT NULL", pg, "TestTxStore"},
 	{"postgres: a lapsed hold looks live", "postgresstore/postgresstore.go", "AND (done OR until > clock_timestamp())", "AND (done OR true)", pg, "TestStore"},
 	{"postgres: a claim that arrives late holds the key", "postgresstore/postgresstore.go", "		if r.State != idempotency.Free {", "		if true {", pg, "LateClaim"},
