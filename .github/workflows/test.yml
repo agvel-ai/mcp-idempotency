@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  IDEMPOTENCY_TEST_POSTGRES: postgres://postgres:test@localhost:5432/postgres
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -22,7 +25,7 @@ jobs:
           - { go: "1.26", postgres: "14" }
           - { go: "1.27", postgres: "18" }
     services:
-      postgres:
+      postgres: &postgres
         image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: test
@@ -30,8 +33,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s --health-timeout 2s --health-retries 30
-    env:
-      IDEMPOTENCY_TEST_POSTGRES: postgres://postgres:test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -43,7 +44,21 @@ jobs:
         env:
           EXPLORE: full
       - run: go test -count=1 -run 'Kill|Contract' -v ./internal/killtest
-      - run: go run ./internal/mutate
-        if: matrix.postgres == '18'
+
+  # Break one guarantee at a time and see that a test fails.
+  mutate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - { go: "1.27", postgres: "18" }
+    services:
+      postgres: *postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
       - run: go test -run '^$' -bench . -benchtime 2s ./postgresstore ./sqlitestore
-        if: matrix.postgres == '18'
+      - run: go run ./internal/mutate
