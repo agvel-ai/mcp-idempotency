@@ -80,7 +80,7 @@ var mutants = []mutant{
 	{"postgres: another call's commit counts as this one's", "postgresstore/postgresstore.go", "if r.token != rec.Token {", "if false {", pg, "Stalled"},
 	{"postgres: a stalled transaction holds its key for good", "postgresstore/postgresstore.go", "min(max(lease.Milliseconds(), 1), math.MaxInt32)", "min(0, math.MaxInt32)", pg, "Stalled"},
 	{"postgres: a lost answer to a commit is not looked up", "postgresstore/postgresstore.go", "			committed = true\n", "", pg, "TestTxStore|LostAnswer"},
-	{"postgres: a lost answer to a claim leaves the key held", "postgresstore/postgresstore.go", "		case held:\n			return rec, nil\n", "", pg, "LostAnswer"},
+	{"postgres: a lost answer to a claim leaves the key held", "postgresstore/postgresstore.go", "		case held:\n", "		case held && false:\n", pg, "LostAnswer"},
 	{"postgres: a resolve overwrites whatever is there", "postgresstore/postgresstore.go", "AND result IS NOT DISTINCT FROM $4", "AND $4::bytea IS NOT DISTINCT FROM $4", pg, "TestStore"},
 	{"postgres: expired rows pile up", "postgresstore/postgresstore.go", "		return s.sweep(ctx, tx)\n	}\n	c.Settle", "		return nil\n	}\n	c.Settle", pg, "Swept"},
 }
