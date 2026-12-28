@@ -2,7 +2,8 @@
 // counts what their tools did. It has only tests.
 //
 // The client is a real one too, on HTTP, behind a load balancer that sends it to
-// a second server on the same store once the first is gone.
+// a second server on the same store once the first is gone. A filestore has one
+// process at a time, so there the second server starts when the first is gone.
 package killtest
 
 import (
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/ashwingopalsamy/mcp-idempotency/filestore"
 	"github.com/ashwingopalsamy/mcp-idempotency/postgresstore"
 	"github.com/ashwingopalsamy/mcp-idempotency/sqlitestore"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -31,8 +33,8 @@ import (
 // serverConfig is what the parent tells a server process, as JSON in the
 // environment.
 type serverConfig struct {
-	Store     string // "sqlite" or "postgres"
-	DSN       string // file, or URL
+	Store     string // "file", "sqlite" or "postgres"
+	DSN       string // directory, file, or URL
 	Table     string // of the store, for postgres
 	Provider  string // base URL of the outside world
 	KillAt    string // the point at which the process kills itself
@@ -62,8 +64,12 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func (c serverConfig) open() (idempotency.TxStore, *sql.DB, error) {
-	if c.Store == "sqlite" {
+func (c serverConfig) open() (idempotency.Store, *sql.DB, error) {
+	switch c.Store {
+	case "file":
+		s, err := filestore.Open(c.DSN)
+		return s, nil, err
+	case "sqlite":
 		s, err := sqlitestore.Open(c.DSN)
 		if err != nil {
 			return nil, nil, err
@@ -144,7 +150,11 @@ func serve(cfg serverConfig) error {
 			return nil, receipt{Order: in.ID, Run: fmt.Sprint(os.Getpid(), "-", time.Now().UnixNano())}, nil
 		})
 	}
-	// transfer writes to the store's own database.
+	// transfer writes to the store's own database, if there is one.
+	effects := map[string]idempotency.Effect{"charge": idempotency.Repeatable}
+	if db != nil {
+		effects["transfer"] = idempotency.Transactional
+	}
 	add("transfer", func(ctx context.Context, id string) error {
 		var err error
 		if tx := idempotency.TxFromContext(ctx); tx != nil {
@@ -175,7 +185,7 @@ func serve(cfg serverConfig) error {
 		srv.AddReceivingMiddleware(idempotency.Dedupe(store, idempotency.DedupeOptions{
 			Scope:        scope,
 			Covers:       func(tool string) bool { return tool != idempotency.StatusToolName },
-			Effects:      map[string]idempotency.Effect{"transfer": idempotency.Transactional, "charge": idempotency.Repeatable},
+			Effects:      effects,
 			Lease:        lease,
 			InFlightWait: 200 * time.Millisecond,
 			Check:        checkLetter(provider),

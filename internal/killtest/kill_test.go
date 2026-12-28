@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,8 @@ func newWorld(t *testing.T, store string) *world {
 	t.Cleanup(w.provider.Close)
 	w.cfg = serverConfig{Store: store, Provider: w.provider.URL}
 	switch store {
+	case "file":
+		w.cfg.DSN = filepath.Join(t.TempDir(), "keys")
 	case "sqlite":
 		w.cfg.DSN = filepath.Join(t.TempDir(), "keys.db")
 		s, err := sqlitestore.Open(w.cfg.DSN)
@@ -171,6 +174,34 @@ func (p *process) kill() {
 	<-p.done
 }
 
+// behind returns a balancer for a first server and the one that takes over.
+func (w *world) behind(t testing.TB, first *process, change func(*serverConfig)) *balancer {
+	t.Helper()
+	if w.cfg.Store != "file" {
+		return &balancer{servers: []*process{first, w.start(t, change)}}
+	}
+	b := &balancer{servers: []*process{first}}
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		select {
+		case <-first.done:
+			b.set(0, w.start(t, change))
+		case <-t.Context().Done():
+		}
+	}()
+	t.Cleanup(func() { <-started })
+	return b
+}
+
+// tools returns those that work with the store.
+func (w *world) tools() []string {
+	if w.db == nil {
+		return []string{"charge", "letter", "mail"}
+	}
+	return []string{"transfer", "charge", "letter", "mail"}
+}
+
 func (p *process) dead() bool {
 	select {
 	case <-p.done:
@@ -193,6 +224,20 @@ func (b *balancer) set(i int, p *process) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.servers[i] = p
+}
+
+// wait returns the server that took over from first.
+func (b *balancer) wait(first *process) *process {
+	<-first.done
+	for {
+		b.mu.Lock()
+		p := b.servers[len(b.servers)-1]
+		b.mu.Unlock()
+		if p != first {
+			return p
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func (b *balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +310,7 @@ func params(tool, order, key string) *mcp.CallToolParams {
 }
 
 func stores(t *testing.T, fn func(t *testing.T, store string)) {
-	for _, s := range []string{"sqlite", "postgres"} {
+	for _, s := range []string{"file", "sqlite", "postgres"} {
 		t.Run(s, func(t *testing.T) { t.Parallel(); fn(t, s) })
 	}
 }
@@ -297,8 +342,11 @@ func TestKilledAtEachPoint(t *testing.T) {
 				t.Run(tool+"/"+point, func(t *testing.T) {
 					t.Parallel()
 					w := newWorld(t, store)
+					if !slices.Contains(w.tools(), tool) {
+						t.Skip("a filestore has no transactions")
+					}
 					first := w.start(t, func(c *serverConfig) { c.KillAt = point })
-					cs := connect(t, &balancer{servers: []*process{first, w.start(t, nil)}}, &patient)
+					cs := connect(t, w.behind(t, first, nil), &patient)
 
 					res, err := cs.CallTool(t.Context(), params(tool, "o1", ""))
 					if !first.dead() {
@@ -325,13 +373,17 @@ func TestKilledWithoutLibrary(t *testing.T) {
 			t.Run(tool, func(t *testing.T) {
 				t.Parallel()
 				w := newWorld(t, store)
+				if !slices.Contains(w.tools(), tool) {
+					t.Skip("a filestore has no transactions")
+				}
 				off := func(c *serverConfig) { c.Unguarded = true }
 				first := w.start(t, func(c *serverConfig) { off(c); c.KillAt = "after-effect" })
-				cs := connect(t, &balancer{servers: []*process{first, w.start(t, off)}}, nil)
+				b := w.behind(t, first, off)
+				cs := connect(t, b, nil)
 				if _, err := cs.CallTool(t.Context(), params(tool, "o1", "")); err == nil {
 					t.Fatal("the first call got an answer")
 				}
-				<-first.done // or the balancer may still send the next call there
+				b.wait(first) // or the balancer may still send the next call there
 				if _, err := cs.CallTool(t.Context(), params(tool, "o1", "")); err != nil {
 					t.Fatal(err)
 				}
@@ -343,11 +395,14 @@ func TestKilledWithoutLibrary(t *testing.T) {
 	})
 }
 
-// TestRandomKills keeps killing and restarting both servers while clients work.
+// TestRandomKills keeps killing and restarting the servers while clients work.
 func TestRandomKills(t *testing.T) {
 	stores(t, func(t *testing.T, store string) {
 		w := newWorld(t, store)
-		b := &balancer{spread: true, servers: []*process{w.start(t, nil), w.start(t, nil)}}
+		b := &balancer{spread: true, servers: []*process{w.start(t, nil)}}
+		if store != "file" {
+			b.servers = append(b.servers, w.start(t, nil))
+		}
 		cs := connect(t, b, &patient)
 
 		stop := make(chan struct{})
@@ -361,15 +416,16 @@ func TestRandomKills(t *testing.T) {
 				case <-time.After(time.Duration(50+rand.IntN(250)) * time.Millisecond):
 				}
 				b.mu.Lock()
-				p := b.servers[i%2]
+				n := i % len(b.servers)
+				p := b.servers[n]
 				b.mu.Unlock()
 				p.kill()
 				kills++
-				b.set(i%2, w.start(t, nil))
+				b.set(n, w.start(t, nil))
 			}
 		})
 
-		tools := []string{"transfer", "charge", "letter", "mail"}
+		tools := w.tools()
 		const perTool, workers = 60, 12
 		type outcome struct{ ok, unknown, lost, wrong int }
 		var mu sync.Mutex
@@ -441,14 +497,18 @@ func TestLostResponseContract(t *testing.T) {
 		for _, tool := range []string{"transfer", "charge", "letter"} {
 			t.Run(tool, func(t *testing.T) {
 				w := newWorld(t, store)
+				if !slices.Contains(w.tools(), tool) {
+					t.Skip("a filestore has no transactions")
+				}
 				first := w.start(t, func(c *serverConfig) { c.KillAt = "before-response" })
-				cs := connect(t, &balancer{servers: []*process{first, w.start(t, nil)}}, nil)
+				b := w.behind(t, first, nil)
+				cs := connect(t, b, nil)
 				ctx := t.Context()
 				key := idempotency.NewKey()
 				if _, err := cs.CallTool(ctx, params(tool, "o1", key)); err == nil {
 					t.Fatal("the first response was not lost")
 				}
-				<-first.done
+				second := b.wait(first)
 				check := func(cs *mcp.ClientSession) (digest string) {
 					t.Helper()
 					// A1, A4: an identical retry gets the first outcome.
@@ -483,6 +543,9 @@ func TestLostResponseContract(t *testing.T) {
 					return st.Digest
 				}
 				before := check(cs)
+				if store == "file" {
+					second.kill()
+				}
 				// A5: and again after a restart, with a new client.
 				after := check(connect(t, &balancer{servers: []*process{w.start(t, nil)}}, nil))
 				if before != after {
