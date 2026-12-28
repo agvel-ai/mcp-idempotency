@@ -99,13 +99,11 @@ func TestMemoryStoreOneWinner(t *testing.T) {
 	var won atomic.Int64
 	var wg sync.WaitGroup
 	for range 64 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if r, _ := s.Acquire(context.Background(), "k", "fp", time.Minute); r.State == Acquired {
 				won.Add(1)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if won.Load() != 1 {

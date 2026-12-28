@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -52,9 +53,7 @@ func cloneResult(r *mcp.CallToolResult) *mcp.CallToolResult {
 
 func errResult(msg string, unknown bool, meta mcp.Meta) *mcp.CallToolResult {
 	r := &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: msg}}, Meta: mcp.Meta{}}
-	for k, v := range meta {
-		r.Meta[k] = v
-	}
+	maps.Copy(r.Meta, meta)
 	if unknown {
 		r.Meta[metaUnknown] = true
 	}
@@ -263,9 +262,7 @@ func ogdevServer(env *serverEnv) mcp.Middleware {
 	const retention = 24 * time.Hour
 	status := func(r *mcp.CallToolResult, st string, extra map[string]any) *mcp.CallToolResult {
 		m := map[string]any{"status": st}
-		for k, v := range extra {
-			m[k] = v
-		}
+		maps.Copy(m, extra)
 		if r.Meta == nil {
 			r.Meta = mcp.Meta{}
 		}

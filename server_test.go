@@ -38,16 +38,14 @@ func TestConcurrentDuplicatesRunOnce(t *testing.T) {
 	ids := make([]string, n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res, err := keyed(context.Background(), cs, "k1", chargeArgs("o1"))
 			if err != nil {
 				t.Error(err)
 				return
 			}
 			ids[i] = structured(t, res).ChargeID
-		}()
+		})
 	}
 	wg.Wait()
 	if got := h.ledger.count("o1"); got != 1 {

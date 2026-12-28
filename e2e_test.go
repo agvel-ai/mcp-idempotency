@@ -20,9 +20,7 @@ func runOrders(t *testing.T, h *harness, s setup, n, workers int) (failed, unkno
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range jobs {
 				_, err := cs.CallTool(context.Background(), callCharge(fmt.Sprintf("o%d", i)))
 				if err != nil {
@@ -32,7 +30,7 @@ func runOrders(t *testing.T, h *harness, s setup, n, workers int) (failed, unkno
 					}
 				}
 			}
-		}()
+		})
 	}
 	for i := range n {
 		jobs <- i

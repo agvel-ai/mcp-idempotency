@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -131,9 +132,7 @@ func withMeta(req mcp.Request, k string, v any) mcp.Request {
 	}
 	cp := *p
 	m := mcp.Meta{}
-	for a, b := range p.Meta {
-		m[a] = b
-	}
+	maps.Copy(m, p.Meta)
 	m[k] = v
 	cp.Meta = m
 	cs, _ := req.GetSession().(*mcp.ClientSession)
@@ -336,23 +335,19 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 	ch := make(chan job)
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := range ch {
 				var local []callOutcome
 				if j.conc {
 					var jm sync.Mutex
 					var jw sync.WaitGroup
 					for _, c := range j.calls {
-						jw.Add(1)
-						go func() {
-							defer jw.Done()
+						jw.Go(func() {
 							o := doCall(c)
 							jm.Lock()
 							local = append(local, o)
 							jm.Unlock()
-						}()
+						})
 					}
 					jw.Wait()
 				} else {
@@ -364,7 +359,7 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 				outs = append(outs, local...)
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	js := jobs(sc, n)
 	for _, j := range js {

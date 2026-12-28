@@ -195,9 +195,7 @@ func oneWinner(t *testing.T, s idempotency.Store) {
 	var mu sync.Mutex
 	won := 0
 	for range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			r, err := s.Acquire(ctx, "k", "fp", time.Minute)
 			if err != nil {
 				t.Error(err)
@@ -208,7 +206,7 @@ func oneWinner(t *testing.T, s idempotency.Store) {
 				won++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if won != 1 {

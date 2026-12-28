@@ -147,9 +147,7 @@ func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, err
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range jobs {
 				cctx, cancel := ctx, context.CancelFunc(func() {})
 				if s.retry == nil && sc.timeout > 0 {
@@ -167,7 +165,7 @@ func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, err
 					failed.Add(1)
 				}
 			}
-		}()
+		})
 	}
 	for i := range orders {
 		jobs <- i

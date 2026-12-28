@@ -80,9 +80,7 @@ func TestRT_LeaseLapseDoubleExecution(t *testing.T) {
 	var wg sync.WaitGroup
 	out := make([]string, 2)
 	for i := range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			time.Sleep(time.Duration(i) * 100 * time.Millisecond)
 			res, err := h(context.Background(), "tools/call", rtReq("k", `{}`))
 			if err != nil {
@@ -91,7 +89,7 @@ func TestRT_LeaseLapseDoubleExecution(t *testing.T) {
 			}
 			r := res.(*mcp.CallToolResult)
 			out[i] = fmt.Sprintf("%s/%v", r.Content[0].(*mcp.TextContent).Text, r.Meta[MetaStatus])
-		}()
+		})
 	}
 	wg.Wait()
 	if runs.Load() != 1 {
@@ -261,11 +259,9 @@ func TestRT_SharedResultDataRace(t *testing.T) { // run with -race
 	h := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) { return shared, nil })
 	var wg sync.WaitGroup
 	for i := range 32 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			h(context.Background(), "tools/call", rtReq(fmt.Sprint("k", i), `{}`))
-		}()
+		})
 	}
 	wg.Wait()
 }

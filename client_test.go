@@ -283,8 +283,7 @@ func TestFinalErrorNotRetried(t *testing.T) {
 	rec := &recorder{}
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
 	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "no_such_tool", Arguments: map[string]any{}})
-	var we *jsonrpc.Error
-	if !errors.As(err, &we) {
+	if _, ok := errors.AsType[*jsonrpc.Error](err); !ok {
 		t.Fatalf("err = %v, want a JSON-RPC error", err)
 	}
 	if a := rec.all(); len(a) != 1 || a[0].Outcome != "error" {
@@ -369,11 +368,8 @@ func TestBackoffFullJitter(t *testing.T) {
 	r.opts.defaults()
 	r.rng = newRand(7)
 	for n := 1; n <= 10; n++ {
-		ceil := 100 * time.Millisecond << (n - 1)
-		if ceil > time.Second {
-			ceil = time.Second
-		}
-		for i := 0; i < 200; i++ {
+		ceil := min(100*time.Millisecond<<(n-1), time.Second)
+		for range 200 {
 			if d := r.backoff(n); d < 0 || d >= ceil {
 				t.Fatalf("backoff(%d) = %v, want [0,%v)", n, d, ceil)
 			}

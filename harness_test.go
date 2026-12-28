@@ -74,8 +74,6 @@ type limitIn struct {
 	Minor   int64  `json:"minor"`
 }
 
-func boolp(b bool) *bool { return &b }
-
 type harness struct {
 	ledger      *ledger
 	reads       atomic.Int64
@@ -105,7 +103,7 @@ func (h *harness) server(s setup) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "charge",
 		Description: "Charge an order.",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolp(true)},
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in chargeIn) (*mcp.CallToolResult, chargeOut, error) {
 		if info, ok := InfoFromContext(ctx); ok {
 			h.keysSeen.Store(info.Key, info)
@@ -131,7 +129,7 @@ func (h *harness) server(s setup) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "set_limit",
-		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: boolp(false)},
+		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, DestructiveHint: new(false)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in limitIn) (*mcp.CallToolResult, any, error) {
 		h.limits.Add(1)
 		return nil, nil, nil
@@ -139,7 +137,7 @@ func (h *harness) server(s setup) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "flaky",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolp(true)},
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in balanceIn) (*mcp.CallToolResult, any, error) {
 		if h.retryableN.Add(-1) >= 0 {
 			return &mcp.CallToolResult{
@@ -153,7 +151,7 @@ func (h *harness) server(s setup) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "two_step",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolp(true)},
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in balanceIn) (*mcp.CallToolResult, any, error) {
 		if req.Params.RequestState == "" {
 			// Ask the client to come back with this state.

@@ -27,7 +27,7 @@ func Example() {
 	refunds := 0
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "refund",
-		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true)},
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in refundIn) (*mcp.CallToolResult, any, error) {
 		// Pass the key on to the payment provider too, so a crash between
 		// its side effect and the store's write is still safe.
@@ -90,5 +90,3 @@ func ExampleStepKey() {
 	fmt.Println(first == again, first == second)
 	// Output: true false
 }
-
-func ptr[T any](v T) *T { return &v }

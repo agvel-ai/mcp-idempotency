@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"weak"
@@ -276,8 +277,7 @@ func (r *retrier) classify(res mcp.Result, err error) (class, time.Duration) {
 		}
 		return clsOK, 0
 	}
-	var we *jsonrpc.Error
-	if errors.As(err, &we) {
+	if we, ok := errors.AsType[*jsonrpc.Error](err); ok {
 		switch we.Code {
 		case CodeInProgress:
 			return clsInProgress, retryAfter(we)
@@ -288,10 +288,8 @@ func (r *retrier) classify(res mcp.Result, err error) (class, time.Duration) {
 		case codeConnClosing, codeRejected:
 			return clsUnknown, 0
 		}
-		for _, c := range r.opts.RetryableCodes {
-			if we.Code == c {
-				return clsRetryableCode, 0
-			}
+		if slices.Contains(r.opts.RetryableCodes, we.Code) {
+			return clsRetryableCode, 0
 		}
 		// The server answered: the call did not run, or ran and failed
 		// in a way the server reports as final.
@@ -368,10 +366,7 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 			case n >= r.opts.MaxAttempts:
 				retry, reason = false, "attempts exhausted"
 			default:
-				delay = r.backoff(n)
-				if hint > delay {
-					delay = hint
-				}
+				delay = max(hint, r.backoff(n))
 				if r.opts.MaxElapsed > 0 && time.Since(start)+delay > r.opts.MaxElapsed {
 					retry, reason = false, "deadline"
 				}
