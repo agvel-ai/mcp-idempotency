@@ -313,8 +313,6 @@ func acquired(t *testing.T, s *postgresstore.Store, key string) idempotency.Reco
 	return r
 }
 
-// When the database refuses a claim there is nothing to find out, so the error
-// comes at once.
 // A driver may call a connection bad before or after it has sent the claim.
 func TestBadConnection(t *testing.T) {
 	db, lossy := openLossy(t)
@@ -336,19 +334,22 @@ func TestBadConnection(t *testing.T) {
 	}
 }
 
+// When the database refuses a claim there is nothing to find out, so the error
+// comes at once.
 func TestRefusedClaimFailsAtOnce(t *testing.T) {
 	db := openDB(t)
 	s, err := postgresstore.New(db, postgresstore.Options{Table: "no_such_table"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Lookup(t.Context(), "k") // open a connection
-	began := time.Now()
-	if r, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour); err == nil {
-		t.Fatalf("Acquire: %+v", r)
-	}
-	if d := time.Since(began); d > 2*time.Second {
-		t.Errorf("took %v", d)
+	for range 2 { // the first already fails to sweep
+		began := time.Now()
+		if r, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour); err == nil {
+			t.Fatalf("Acquire: %+v", r)
+		}
+		if d := time.Since(began); d > 2*time.Second {
+			t.Errorf("took %v", d)
+		}
 	}
 }
 
@@ -382,6 +383,29 @@ func TestStrictDefaultIsolation(t *testing.T) {
 		if won.Load() != 1 {
 			t.Fatalf("%d winners", won.Load())
 		}
+	}
+
+	// Someone else changes a row while its holder is about to.
+	r, err := s.Acquire(t.Context(), "busy", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Rollback()
+	if _, err := other.Exec(`UPDATE ` + table + ` SET until = until WHERE key = 'busy'`); err != nil {
+		t.Fatal(err)
+	}
+	completed := make(chan error)
+	go func() { completed <- s.Complete(t.Context(), "busy", r.Token, []byte(`{}`), time.Hour) }()
+	time.Sleep(50 * time.Millisecond)
+	if err := other.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-completed; err != nil {
+		t.Errorf("Complete: %v", err)
 	}
 
 	// Calls that have nothing to do with each other do not fail each other, not

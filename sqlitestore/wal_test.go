@@ -292,6 +292,52 @@ func TestSyncFollowsTheLog(t *testing.T) {
 	}
 }
 
+// A sync that has begun may miss a commit, so its caller needs the next one.
+func TestLateCommitWaitsForItsOwnSync(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
+	began, end := make(chan struct{}), make(chan struct{})
+	s.SetSync(func(string) error {
+		began <- struct{}{}
+		<-end
+		return nil
+	})
+	acquire := func(key string) <-chan error {
+		over := make(chan error, 1)
+		go func() {
+			_, err := s.Acquire(t.Context(), key, "fp", time.Minute, time.Hour)
+			over <- err
+		}()
+		return over
+	}
+	first := acquire("first")
+	<-began
+	second := acquire("second")
+	for {
+		r, err := s.Lookup(t.Context(), "second")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.State == idempotency.InFlight {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // it has committed, and now waits
+	end <- struct{}{}
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-began:
+	case <-second:
+		t.Fatal("told after a sync that began before the commit")
+	}
+	end <- struct{}{}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClosedStoreFails(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
 	s.Close()
