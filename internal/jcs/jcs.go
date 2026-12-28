@@ -51,15 +51,6 @@ func Append(dst, data []byte) ([]byte, error) {
 // writers keeps the slices of writers for the next one.
 var writers = sync.Pool{New: func() any { return new(writer) }}
 
-// Marshal encodes v with encoding/json and returns its canonical form.
-func Marshal(v any) ([]byte, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return Transform(b)
-}
-
 // writer copies valid JSON from in to out in canonical form.
 type writer struct {
 	in  []byte
@@ -300,7 +291,7 @@ func (w *writer) number() error {
 			return nil
 		}
 	}
-	s, err := FormatNumber(f)
+	s, err := formatNumber(f)
 	w.out = append(w.out, s...)
 	return err
 }
@@ -352,9 +343,9 @@ func appendString(out, s []byte) []byte {
 // every integer.
 const maxExact = 1 << 53
 
-// FormatNumber writes f the way ECMAScript's Number.prototype.toString does,
+// formatNumber writes f the way ECMAScript's Number.prototype.toString does,
 // which is what RFC 8785 section 3.2.2.3 asks for.
-func FormatNumber(f float64) (string, error) {
+func formatNumber(f float64) (string, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return "", errors.New("jcs: NaN and Infinity are not valid JSON")
 	}

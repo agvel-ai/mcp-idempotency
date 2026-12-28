@@ -44,18 +44,18 @@ func TestFormatNumber(t *testing.T) {
 		{333333333.3333333, "333333333.3333333"},
 	}
 	for _, c := range cases {
-		got, err := FormatNumber(c.in)
+		got, err := formatNumber(c.in)
 		if err != nil {
 			t.Fatalf("%v: %v", c.in, err)
 		}
 		if got != c.want {
-			t.Errorf("FormatNumber(%v) = %q, want %q", c.in, got, c.want)
+			t.Errorf("formatNumber(%v) = %q, want %q", c.in, got, c.want)
 		}
 	}
-	if _, err := FormatNumber(math.NaN()); err == nil {
+	if _, err := formatNumber(math.NaN()); err == nil {
 		t.Error("NaN: want error")
 	}
-	if _, err := FormatNumber(math.Inf(1)); err == nil {
+	if _, err := formatNumber(math.Inf(1)); err == nil {
 		t.Error("Inf: want error")
 	}
 }
@@ -94,11 +94,11 @@ func TestTransformRejects(t *testing.T) {
 	}
 }
 
-func TestMarshalStableAcrossMapOrder(t *testing.T) {
-	a, _ := Marshal(map[string]any{"x": 1, "y": []int{1, 2}, "a": "s"})
-	b, _ := Marshal(map[string]any{"a": "s", "y": []int{1, 2}, "x": 1.0})
-	if string(a) != string(b) {
-		t.Fatalf("%s != %s", a, b)
+func TestStableAcrossMemberOrder(t *testing.T) {
+	a, errA := Transform([]byte(`{"x": 1, "y": [1, 2], "a": "s"}`))
+	b, errB := Transform([]byte(`{"a": "s", "y": [1, 2], "x": 1.0}`))
+	if errA != nil || errB != nil || !bytes.Equal(a, b) {
+		t.Fatalf("%s (%v) != %s (%v)", a, errA, b, errB)
 	}
 }
 
@@ -133,7 +133,7 @@ func refAppend(out []byte, v any) (_ []byte, err error) {
 		if r, ok := new(big.Rat).SetString(string(x)); ok && r.IsInt() && math.Abs(f) >= maxExact {
 			return append(out, r.Num().String()...), nil
 		}
-		s, err := FormatNumber(f)
+		s, err := formatNumber(f)
 		return append(out, s...), err
 	case []any:
 		out = append(out, '[')
