@@ -186,7 +186,8 @@ func appendField(b []byte, s string) []byte {
 
 // CallInfo describes a keyed call to a tool handler behind [Dedupe].
 type CallInfo struct {
-	// Key is the idempotency key of the call.
+	// Key is the idempotency key as the client sent it, without the scope: two
+	// tenants may use the same one.
 	Key string
 	// TakenOver is true when an earlier attempt with this key vanished: it may
 	// have done some or all of its work. A handler should check downstream
