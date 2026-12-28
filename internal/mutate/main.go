@@ -80,6 +80,8 @@ var mutants = []mutant{
 	{"sqlite: a transaction begins after a failed sync", "sqlitestore/sqlitestore.go", "	if err := s.log.failed(); err != nil {\n		return rec, nil, err\n	}\n", "", sqlite, "FailedSync"},
 	{"sqlite: a failed sync is forgotten", "sqlitestore/wal.go", "		l.err = err\n", "", sqlite, "FailedSync"},
 	{"sqlite: expired rows pile up", "sqlitestore/sqlitestore.go", "s.calls.Add(1)%sweepEvery == 1", "false", sqlite, "Swept"},
+	{"sqlite: only the first rows are swept", "sqlitestore/sqlitestore.go", "s.swept.Store(to)", "s.swept.Store(0)", sqlite, "Swept"},
+	{"sqlite: the sweep never starts over", "sqlitestore/sqlitestore.go", "	if n < sweepRows {\n		s.swept.Store(0)", "	if n < 0 {\n		s.swept.Store(0)", sqlite, "Swept"},
 	{"sql: the end of the request ends the transaction", "internal/sqltx/sqltx.go", "context.WithCancel(context.WithoutCancel(ctx))", "context.WithCancel(ctx)", sqlite, "TestTxStore"},
 	{"sql: a rolled back tool is reported as done", "internal/sqltx/sqltx.go", "	case committed:\n		return nil", "	case committed || true:\n		return nil", sqlite, "TestTxStore"},
 	{"kill: the claim is committed before the effect", "sqlitestore/sqlitestore.go", "	rec, err = s.claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)", "	rec, err = s.claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)\n	tx.Commit()", "./internal/killtest", "KilledAtEachPoint/sqlite/transfer"},

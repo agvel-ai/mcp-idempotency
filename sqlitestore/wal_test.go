@@ -253,20 +253,31 @@ func TestFailedSyncIsFinal(t *testing.T) {
 func TestExpiredRowsAreSwept(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
 	ctx := t.Context()
-	if _, err := s.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
-		INSERT INTO idempotency_keys (key, fingerprint, token, until, forget_at) SELECT CAST('old' || i AS BLOB), 'fp', '', 1, 1 FROM n`); err != nil {
-		t.Fatal(err)
+	exec := func(query string) {
+		t.Helper()
+		if _, err := s.DB().Exec(query); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for i := range 33 {
+	// 200 rows that stay, then 100 that have expired.
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+		INSERT INTO idempotency_keys (key, fingerprint, token, until, forget_at)
+		SELECT CAST('old' || i AS BLOB), 'fp', '', 1, CASE WHEN i <= 200 THEN 9e15 ELSE 1 END FROM n`)
+	// Every 32nd call looks at 128 rows, and starts over after the last.
+	want := []int{100, 100 - (256 - 200), 0, 0}
+	for i := range 32*3 + 1 {
+		if i == 32*3 {
+			exec(`UPDATE idempotency_keys SET forget_at = 1 WHERE fence = 1`)
+		}
 		if _, err := s.Acquire(ctx, fmt.Sprint(i), "fp", time.Minute, time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		var left int
-		if err := s.DB().QueryRow(`SELECT count(*) FROM idempotency_keys WHERE until = 1`).Scan(&left); err != nil {
+		var expired, live int
+		if err := s.DB().QueryRow(`SELECT count(*) FILTER (WHERE forget_at = 1), count(*) FILTER (WHERE forget_at = 9e15) FROM idempotency_keys`).Scan(&expired, &live); err != nil {
 			t.Fatal(err)
 		}
-		if want := 50 * (1 - i/32); left != want {
-			t.Fatalf("%d expired rows after %d calls, want %d", left, i+1, want)
+		if expired != want[i/32] || live != 200-i/(32*3) {
+			t.Fatalf("%d expired rows and %d others after %d calls, want %d and %d", expired, live, i+1, want[i/32], 200-i/(32*3))
 		}
 	}
 }

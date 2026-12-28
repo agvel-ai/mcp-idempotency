@@ -48,14 +48,14 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 	until       INTEGER NOT NULL, -- lease end while held, replay end once done
 	forget_at   INTEGER NOT NULL, -- when the row may be deleted
 	result      BLOB
-);
-CREATE INDEX IF NOT EXISTS idempotency_keys_forget_at ON idempotency_keys (forget_at);`
+);`
 
-// One claim in sweepEvery deletes up to sweepLimit expired rows, so the first call
-// after a long pause does not pay for all of them.
+// One claim in sweepEvery looks for expired rows among the next sweepRows, and starts
+// over at the end of the table. An index on forget_at would find them at once, but
+// every call would have to keep it up to date, twice.
 const (
 	sweepEvery = 32
-	sweepLimit = 100
+	sweepRows  = 128
 )
 
 // busyTimeout is how long to wait for another process to let go of the file.
@@ -66,7 +66,8 @@ const (
 	peekSQL     = `SELECT fence, fingerprint, done, until, result FROM idempotency_keys WHERE key = ? AND forget_at > ?`
 	insertSQL   = `INSERT INTO idempotency_keys (key, fingerprint, token, until, forget_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`
 	deleteSQL   = `DELETE FROM idempotency_keys WHERE key = ?`
-	sweepSQL    = `DELETE FROM idempotency_keys WHERE fence IN (SELECT fence FROM idempotency_keys WHERE forget_at <= ? LIMIT ?)`
+	nextSQL     = `SELECT count(*), coalesce(max(fence), 0) FROM (SELECT fence FROM idempotency_keys WHERE fence > ? ORDER BY fence LIMIT ?)`
+	sweepSQL    = `DELETE FROM idempotency_keys WHERE fence > ? AND fence <= ? AND forget_at <= ?`
 	extendSQL   = `UPDATE idempotency_keys SET until = ?, forget_at = forget_at + ? - until WHERE key = ? AND token = ? AND done = 0`
 	completeSQL = `UPDATE idempotency_keys SET done = 1, result = ?, until = ?, forget_at = ? WHERE key = ? AND token = ? AND done = 0`
 	releaseSQL  = `DELETE FROM idempotency_keys WHERE key = ? AND token = ? AND done = 0`
@@ -80,6 +81,7 @@ type Store struct {
 	writer *writer
 	log    *wal
 	calls  atomic.Uint64 // counts towards sweepEvery
+	swept  atomic.Int64  // the fence up to which sweep has looked
 }
 
 var _ idempotency.TxStore = (*Store)(nil)
@@ -128,7 +130,7 @@ func Open(path string) (*Store, error) {
 }
 
 func (s *Store) prepare(abs string) error {
-	for _, query := range []string{peekSQL, insertSQL, deleteSQL, sweepSQL, extendSQL, completeSQL, releaseSQL} {
+	for _, query := range []string{peekSQL, insertSQL, deleteSQL, nextSQL, sweepSQL, extendSQL, completeSQL, releaseSQL} {
 		stmt, err := s.db.Prepare(query)
 		if err != nil {
 			return err
@@ -252,9 +254,28 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key []byte, fingerprint s
 		}
 	}
 	if err == nil && s.calls.Add(1)%sweepEvery == 1 {
-		_, err = tx.StmtContext(ctx, s.stmts[sweepSQL]).ExecContext(ctx, now.UnixMicro(), sweepLimit)
+		err = s.sweep(ctx, tx, now)
 	}
 	return rec, err
+}
+
+// sweep deletes the expired rows among the next sweepRows.
+func (s *Store) sweep(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	from := s.swept.Load()
+	var n, to int64
+	if err := tx.StmtContext(ctx, s.stmts[nextSQL]).QueryRowContext(ctx, from, sweepRows).Scan(&n, &to); err != nil {
+		return err
+	}
+	if n < sweepRows {
+		s.swept.Store(0)
+	} else {
+		s.swept.Store(to)
+	}
+	if n == 0 {
+		return nil
+	}
+	_, err := tx.StmtContext(ctx, s.stmts[sweepSQL]).ExecContext(ctx, from, to, now.UnixMicro())
+	return err
 }
 
 // Begin implements [idempotency.TxStore].
