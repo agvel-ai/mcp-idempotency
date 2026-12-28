@@ -139,16 +139,11 @@ func crashOnce(t *testing.T, policy Effect, keyAware bool, point string) (effect
 	case "after-complete":
 		mw(ctx, "tools/call", req) // finished; only the response was lost
 	default:
-		started := make(chan struct{})
-		go func() { close(started); mw(ctx, "tools/call", req) }()
-		<-started
-		for mem.Len() == 0 { // wait until the first attempt holds the key
+		go mw(ctx, "tools/call", req)
+		// Wait until the handler has the first attempt, or the retry would be
+		// the one that blocks.
+		for attempt.Load() == 0 || point == "after-effect" && acted.Load() == 0 {
 			time.Sleep(time.Millisecond)
-		}
-		if point == "after-effect" {
-			for acted.Load() == 0 {
-				time.Sleep(time.Millisecond)
-			}
 		}
 	}
 	if point == "after-acquire" || point == "after-effect" {
