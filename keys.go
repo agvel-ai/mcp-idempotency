@@ -23,16 +23,21 @@ import (
 const MetaKey = "idempotency-key"
 
 // MetaStatus is the _meta property the server sets on a keyed result:
-// [StatusExecuted] the first time, [StatusReplayed] for a stored result.
+// [StatusExecuted] the first time, [StatusReplayed] for a stored result, or one
+// of the others.
 const MetaStatus = "idempotency-status"
 
 // Values of [MetaStatus].
 const (
 	StatusExecuted = "executed"
 	StatusReplayed = "replayed"
+	// StatusReleased: the call's result is not kept (see
+	// [DedupeOptions.Cache]), mostly because the tool says it did nothing. A
+	// retry with the key runs the call again.
+	StatusReleased = "released"
 	// StatusUnrecorded: the call ran, but the store could not be told how
 	// it ended. A retry after the lease lapses gets [CodeOutcomeUnknown],
-	// or runs the call again under [TakeoverRerun].
+	// or runs the call again if the tool is [Repeatable].
 	StatusUnrecorded = "unrecorded"
 )
 

@@ -23,8 +23,8 @@ const (
 	InFlight
 	// Done: the call finished; Record.Result holds what to replay.
 	Done
-	// Lapsed: the key's holder let its lease run out. Only Lookup returns
-	// it; Acquire takes such a key over.
+	// Lapsed: the key's holder let its lease run out. Acquire takes such a
+	// key over, and returns this only if the fingerprint differs.
 	Lapsed
 	// Free: there is no record of the key. Only Lookup returns it.
 	Free
@@ -57,8 +57,9 @@ type Record struct {
 	// Token identifies this holder, for Acquired. Extend, Complete and
 	// Release take it.
 	Token string
-	// Fence, for Acquired, grows with every acquisition made through the
-	// store. A holder passes it to the resource it writes to, which
+	// Fence is the number of the acquisition that made the record, for
+	// Acquired and from Lookup. It grows with every acquisition made through
+	// the store. A holder passes it to the resource it writes to, which
 	// rejects a write carrying a fence lower than one it has already
 	// seen for the same key. That is what stops a paused holder whose
 	// lease lapsed from acting after its successor did. A store that
@@ -89,18 +90,19 @@ var ErrStoreFull = errors.New("idempotency: store is full")
 // storetest package checks an implementation against these rules.
 //
 // A key holds bytes a client chose, a zero byte included, so a store must
-// not keep it in a column type that alters or refuses some of them. A write
-// that returns an error should not have taken effect: the caller tries again
-// and would be told [ErrNotHolder].
+// not keep it in a column type that alters or refuses some of them. If the
+// answer to a write is lost, a store should find out what became of it, above
+// all for Acquire: a key held by nobody who knows of it looks like that of a
+// call that vanished.
 //
 // A lease is how long a holder may go without renewing before another
 // caller may take the key over. A holder keeps the key past its lease until
 // someone takes it over: Extend and Complete succeed for the current token.
 type Store interface {
 	// Acquire returns Acquired with a new token and fence if the key is
-	// free, or if its holder's lease lapsed and fingerprint matches
-	// (TakenOver). It returns InFlight while a lease is live and Done once
-	// a result is stored. It stores fingerprint only when the key is new.
+	// free, or if its holder's lease lapsed and fingerprint is the stored one
+	// (TakenOver). It returns InFlight while a lease is live, Lapsed if it
+	// is not but fingerprint differs, and Done once a result is stored.
 	//
 	// keep is how long to remember the key after its lease lapses, so that a
 	// late retry still learns that the outcome is unknown.
@@ -115,10 +117,11 @@ type Store interface {
 	// Lookup reports the key's state and changes nothing. Free means that no
 	// call holds the key either, not even in a transaction of a [TxStore].
 	Lookup(ctx context.Context, key string) (Record, error)
-	// Resolve replaces a stored result, only if it still equals old, and
-	// keeps the new one for ttl. A nil result forgets the key instead. It
-	// returns ErrNotHolder if old is not what is stored.
-	Resolve(ctx context.Context, key string, old, result []byte, ttl time.Duration) error
+	// Resolve makes result the outcome of a key, only if the key is still as
+	// Lookup returned it in old, Done or Lapsed. The record is kept for as
+	// long as it was going to be. A nil result forgets the key instead. It
+	// returns ErrNotHolder if the key has changed since.
+	Resolve(ctx context.Context, key string, old Record, result []byte) error
 }
 
 // TxStore is a [Store] in a SQL database that can also commit a call's record
@@ -145,8 +148,9 @@ type Tx interface {
 	// returns ErrRolledBack if nothing was committed for certain, and
 	// another error if that could not be found out.
 	Commit(ctx context.Context, result []byte) error
-	// Rollback undoes the tool's writes and the claim. It does nothing
-	// after Commit.
+	// Rollback undoes the tool's writes and the claim. It returns
+	// [sql.ErrTxDone] if the transaction is over already: after Commit, or
+	// because the tool ended it itself.
 	Rollback() error
 }
 
@@ -234,10 +238,12 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease,
 	if r != nil && r.done {
 		return Record{State: Done, Fingerprint: r.fingerprint, Result: r.result}, nil
 	}
-	if r != nil && (now.Before(r.until) || r.fingerprint != fingerprint) {
-		// Live, or lapsed but for another call: only a retry of the same
-		// call may take a lapsed key over.
+	if r != nil && now.Before(r.until) {
 		return Record{State: InFlight, Fingerprint: r.fingerprint}, nil
+	}
+	if r != nil && r.fingerprint != fingerprint {
+		// Only a retry of the same call may take a lapsed key over.
+		return Record{State: Lapsed, Fingerprint: r.fingerprint}, nil
 	}
 	if r == nil {
 		if len(s.records) >= cmp.Or(max(s.MaxEntries, 0), 1_000_000) {
@@ -338,7 +344,7 @@ func (s *MemoryStore) Lookup(_ context.Context, key string) (Record, error) {
 	if r == nil {
 		return Record{State: Free}, nil
 	}
-	rec := Record{State: InFlight, Fingerprint: r.fingerprint}
+	rec := Record{State: InFlight, Fingerprint: r.fingerprint, Fence: r.fence}
 	switch {
 	case r.done:
 		rec.State, rec.Result = Done, r.result
@@ -349,21 +355,25 @@ func (s *MemoryStore) Lookup(_ context.Context, key string) (Record, error) {
 }
 
 // Resolve implements [Store].
-func (s *MemoryStore) Resolve(_ context.Context, key string, old, result []byte, ttl time.Duration) error {
+func (s *MemoryStore) Resolve(_ context.Context, key string, old Record, result []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.expireLocked(now)
 	r := s.records[key]
-	if r == nil || !r.done || !bytes.Equal(r.result, old) {
+	if r == nil || r.fence != old.Fence || r.done != (old.State == Done) ||
+		!r.done && now.Before(r.until) || !bytes.Equal(r.result, old.Result) {
 		return ErrNotHolder
+	}
+	if !r.done {
+		close(r.waitc)
 	}
 	if result == nil {
 		delete(s.records, key)
 		return nil
 	}
-	r.result = bytes.Clone(result)
-	s.keepUntilLocked(key, r, now.Add(ttl))
+	r.done, r.token = true, ""
+	r.result, r.until = bytes.Clone(result), r.forget
 	return nil
 }
 

@@ -37,7 +37,7 @@ func (c *call) serveTx(ctx context.Context) (mcp.Result, error) {
 		case err != nil && timedOut:
 			return nil, c.inProgress("the store is busy, maybe with another call with this key")
 		case err != nil:
-			return nil, c.notStarted(err)
+			return nil, c.unavailable(err)
 		case rec.State == Acquired:
 			return c.runTx(ctx, rec, tx)
 		}
@@ -67,30 +67,36 @@ func (c *call) runTx(ctx context.Context, rec Record, tx Tx) (mcp.Result, error)
 	ctr, _ := res.(*mcp.CallToolResult)
 	switch {
 	case err != nil && refused(err):
-		c.event("released")
-		return res, err
+		return res, c.rollBack(ctx, tx, "released", err)
 	case err != nil, hctx.Err() != nil && (ctr == nil || ctr.IsError):
-		return nil, c.rolledBack("it failed: " + errString(err, ctr))
+		return nil, c.rollBack(ctx, tx, "rolled-back", rolledBack("it failed: "+errString(err, ctr)))
 	case ctr == nil:
-		c.event("rolled-back")
-		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError,
-			Message: "idempotency: a Transactional tool must return a tool result; the call was rolled back"}
+		return nil, c.rollBack(ctx, tx, "rolled-back", &jsonrpc.Error{Code: jsonrpc.CodeInternalError,
+			Message: "idempotency: a Transactional tool must return a tool result; the call was rolled back"})
 	case asksForInput(ctr):
-		c.event("released")
+		if err := c.rollBack(ctx, tx, "released", nil); err != nil {
+			return nil, err
+		}
 		return ctr, nil
-	case !c.opts.Cache(ctr):
-		c.event("released")
-		return withStatus(ctr, c.key, StatusExecuted), nil
+	case ctr.IsError && !c.opts.Cache(ctr):
+		if err := c.rollBack(ctx, tx, "released", nil); err != nil {
+			return nil, err
+		}
+		return withStatus(ctr, c.key, StatusReleased), nil
 	case ctr.IsError:
 		// Keep the answer but not what the tool wrote before it failed.
 		sctx, cancel := c.storeCtx(ctx)
 		err := tx.Undo(sctx)
 		cancel()
 		if err != nil {
-			return nil, c.rolledBack(err.Error())
+			return nil, c.rollBack(ctx, tx, "rolled-back", rolledBack(err.Error()))
 		}
 	}
 	data, outcome := c.encode(ctr, rec.Fence)
+	if !ctr.IsError && !c.opts.Cache(ctr) {
+		// It did its work, so its writes stay, and with them the key.
+		data, outcome = resultNotKept, "not-kept"
+	}
 	if err := c.commit(ctx, tx, data, outcome, nil); err != nil {
 		return nil, err
 	}
@@ -107,7 +113,8 @@ func (c *call) commit(ctx context.Context, tx Tx, data []byte, outcome string, t
 		c.event(outcome)
 		return then
 	case errors.Is(err, ErrRolledBack):
-		return c.rolledBack(err.Error())
+		c.event("rolled-back")
+		return rolledBack(err.Error())
 	default:
 		// The database did not say whether it committed. Asking again with
 		// the same key is safe, and finds out.
@@ -115,7 +122,23 @@ func (c *call) commit(ctx context.Context, tx Tx, data []byte, outcome string, t
 	}
 }
 
-func (c *call) rolledBack(why string) error {
-	c.event("rolled-back")
+// rollBack undoes the call and returns then, unless the tool ended the
+// transaction itself, against the rules, and left something behind.
+func (c *call) rollBack(ctx context.Context, tx Tx, outcome string, then error) error {
+	if errors.Is(tx.Rollback(), sql.ErrTxDone) {
+		sctx, cancel := c.storeCtx(ctx)
+		defer cancel()
+		// If the tool committed, the claim is there too. The next retry finds
+		// it and records that the outcome is unknown.
+		if rec, err := c.store.Lookup(sctx, c.storeKey); err != nil || rec.State != Free {
+			c.event("unknown")
+			return c.unknown("ended its transaction itself and then failed")
+		}
+	}
+	c.event(outcome)
+	return then
+}
+
+func rolledBack(why string) error {
 	return withRetryAfter(CodeNotStarted, 0, "the call was rolled back and left nothing behind: "+why)
 }

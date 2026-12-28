@@ -89,10 +89,6 @@ func (c *Claim) Commit(ctx context.Context, result []byte) error {
 
 // Rollback implements [idempotency.Tx].
 func (c *Claim) Rollback() error {
-	err := c.Tx.Rollback()
-	c.End()
-	if err == sql.ErrTxDone {
-		return nil
-	}
-	return err
+	defer c.End()
+	return c.Tx.Rollback()
 }

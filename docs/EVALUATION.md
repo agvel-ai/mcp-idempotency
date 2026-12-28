@@ -8,21 +8,25 @@ measurements anyone can rerun:
 2. What does it do that other MCP retry and deduplication tools do not, and
    where is it worse?
 
-Everything here was measured on one machine (Apple M4 Pro, Go 1.27.5,
-darwin/arm64) over the SDK's in-memory transport. The commands are at the end.
+Most of it was measured on one machine (Apple M4 Pro, Go 1.27.5, darwin/arm64)
+over the SDK's in-memory transport. The killed servers run over HTTP, and
+everything with PostgreSQL ran on GitHub's Linux runners. The commands are at the
+end.
 
 ## Method
 
-Seven instruments, each aimed at a different way to be wrong.
+Each instrument is aimed at a different way to be wrong.
 
 | instrument | what it runs | what it can show |
 |---|---|---|
 | `cmd/faultbench` | the real library, seeded request drops, lost responses and attempt timeouts | duplicate effects, false failures and unknowns at volume |
-| `TestCrashPoints` | the real library, with the first attempt's process killed at each point of a call's life | what a retry does after a crash, per takeover policy and handler kind |
-| `TestKilledProcess` in `sqlitestore` | the real library in a separate process, killed after its handler acted | whether a new process on the same file still knows the key |
+| `internal/killtest` | two real MCP servers over HTTP on one store, killed with `SIGKILL`, and a client that retries through a load balancer | what a crash does to each kind of tool, end to end |
+| `TestEveryInterleaving` | the real middleware on a simulated store and clock, with two or three attempts at one call | whether any order of their steps, crashes and stalls acts twice or gives a false answer |
+| `internal/mutate` | the test suite, on versions of the library with one guarantee broken on purpose | whether the tests would notice |
+| `TestCrashPoints` | the real library, with the first attempt's process simulated as dead at each point of a call's life | what a retry does after a crash, per kind of tool |
 | `regression_test.go` | 22 attacks from an adversarial review of the first version | that each break stays fixed, or is an accepted, documented limit |
 | tests named in the second review below | the breaks a second review found | that each stays fixed |
-| `storetest` | any `Store` implementation | the store rules the middleware relies on |
+| `storetest` | any `Store` or `TxStore`: memory, SQLite, PostgreSQL 14 and 18 | the store rules the middleware relies on |
 | `cmd/rivalbench` | the real library beside Go models of six other tools | how the policies compare on the same faults |
 
 The rival numbers come from **models**, not from the rivals' code. Each model
@@ -91,26 +95,65 @@ The first attempt's process is killed at each point of a call's life, its lease
 lapses, and the same key is sent again ([raw](results/crashpoints.txt)). A
 "key-aware" handler passes the key to its backend, which acts once per key.
 
-| policy | handler | crash point | effects | retry is told |
+| effect | handler | crash point | effects | retry is told |
 |---|---|---|---:|---|
-| unknown (default) | either | before acquire | 1 | executed |
-| unknown (default) | either | after acquire, before acting | 0 | outcome unknown |
-| unknown (default) | either | after acting, before storing | 1 | outcome unknown |
-| unknown (default) | either | after storing | 1 | replayed |
-| rerun | naive | after acquire, before acting | 1 | executed |
-| rerun | naive | after acting, before storing | **2** | executed |
-| rerun | key-aware | after acting, before storing | 1 | executed |
+| `OneShot` (default) | either | before acquire | 1 | executed |
+| `OneShot` (default) | either | after acquire, before acting | 0 | outcome unknown |
+| `OneShot` (default) | either | after acting, before storing | 1 | outcome unknown |
+| `OneShot` (default) | either | after storing | 1 | replayed |
+| `Repeatable` | naive | after acquire, before acting | 1 | executed |
+| `Repeatable` | naive | after acting, before storing | **2** | executed |
+| `Repeatable` | key-aware | after acting, before storing | 1 | executed |
 
-With the default policy nothing ever acts twice, at a price: a call that died
-before acting is also reported as outcome unknown, because the server cannot
-tell the two crashes apart. `TakeoverRerun` removes that false unknown and is
-safe only for handlers that check their backend first, or write through the key
-or `CallInfo.Fence`.
+By default nothing ever acts twice, at a price: a call that died before acting is
+also reported as outcome unknown, because the server cannot tell the two crashes
+apart. A `Check` can, by asking the provider. `Repeatable` removes the false unknown
+too, but the bold row shows what happens to a tool that is called repeatable and is
+not. `Transactional` has no such row: there is no moment between acting and storing.
 
-The crash in that table is simulated on a store that outlives it.
-`TestKilledProcess` uses a real one: a process with `sqlitestore` finishes one
-call, acts on a second and is killed. A new process on the same file replays the
-first, answers outcome unknown for the second, and each effect happened once.
+### Servers killed for real
+
+`TestKilledAtEachPoint` starts two MCP servers over HTTP on one store, behind a load
+balancer. The first kills itself with `SIGKILL` at the given point of its first call.
+The client keeps its key and retries, and the second server answers. A provider in
+the test process, or a table in the store's database, counts what happened. The
+results are the same on SQLite, PostgreSQL 14 and PostgreSQL 18:
+
+| tool | before the claim | before it acts | after it acts | before the response |
+|---|---|---|---|---|
+| `Transactional` | 1, success | 1, success | 1, success | 1, success |
+| `Repeatable`, provider acts once per key | 1, success | 1, success | 1, success | 1, success |
+| `OneShot`, `Check` asks the provider | 1, success | 1, success | 1, success | 1, success |
+| `OneShot` | 1, success | 0, outcome unknown | 1, outcome unknown | 1, success |
+
+Without the library the same kill after the effect makes each tool act twice
+(`TestKilledWithoutLibrary`).
+
+`TestRandomKills` keeps killing and restarting both servers at random moments while 12
+callers make 60 calls to each tool ([raw](results/kills.txt)):
+
+@@KILLTABLE@@
+
+### Every order of steps
+
+`TestEveryInterleaving` treats each call to the store and each act of the tool as one
+step. It runs the attempts in every order those steps can take. At each step an
+attempt may also die, stall past its lease, or lose the answer to its commit, up to
+the limits in the test. A last retry follows. After each order it checks that the
+call acted at most once, that nobody was told "executed" or "replayed" without an
+effect, that nobody was told "not started" after acting, and that the last retry
+gets a final answer ([raw](results/orders.txt)):
+
+@@ORDERTABLE@@
+
+This covers the middleware's logic, not the databases: `storetest` and the killed
+servers do that.
+
+### Would the tests notice?
+
+`internal/mutate` breaks @@MUTANTS@@ guarantees one at a time, for example by letting
+a stale holder finish or by committing a failed tool's writes, and runs the tests
+that should fail. All of them do ([list](results/mutations.md)).
 
 ### Against other tools
 
@@ -132,7 +175,7 @@ two tenants using the same key; **g** two intended, identical calls.
 | blind retry | 222 dup | 1000 dup | 413 dup | 120 dup | 120 dup | clean | clean | clean |
 | mcp-resile (retry policy on writes) | 206 dup, 16 false fail | 1000 dup | 383 dup, 21 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
 | **mcp-idempotency** (Scope by tenant, defaults) | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | clean | clean |
-| mcp-idempotency, TakeoverRerun | clean | clean | 300 unknown | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
+| mcp-idempotency, `Repeatable` with a tool that is not | clean | clean | 300 unknown | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, SingleTenant on a shared server | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | 1000 wrong | clean |
 | **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 335 unknown | 102 unknown | 102 unknown | 1000 refused | clean | clean |
 | ogdevhq/mcp-retry-safe | clean | clean | 413 dup | 120 dup | 111 dup | 1000 refused | clean | clean |
@@ -142,38 +185,41 @@ two tenants using the same key; **g** two intended, identical calls.
 | oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 413 dup | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
 | finemcp cache + blind client | clean | clean | 413 dup | 120 dup | 120 dup | clean | clean | 1000 wrong |
 
+Two projects are close enough to compare feature by feature; the README has that
+table. mcp-retry-safe is modelled above. [mcp-once](https://github.com/AmirK-S/mcp-once)
+(C#, commit 9438c2e) was read and not modelled: its three effect classes give the same
+answers as `Transactional`, `Repeatable` and `OneShot` in its own published crash
+table, which was made by killing real servers on PostgreSQL.
+
 ## Verdict
 
-**Where it is better.** With its defaults and `sqlitestore`, mcp-idempotency is
-clean or honest in every scenario. With `MemoryStore` it is so in every one
-except d1. Only one modelled rival comes close: tripl3tr3s's store, and only
-with four non-default settings (an in-flight wait, "uncertain" on lease expiry,
-aborted runs not retryable, request verification), a durable store and a client
-that the tool author writes. With its defaults that store duplicates 413 times
-in scenario c. mcp-idempotency is also the only tool compared here that ships both halves, client retry and server deduplication, as in-process middleware
-for the official Go SDK, with a wire contract between them: error codes for
-in progress, conflict, outcome unknown, not started and result not kept, and a
-per-tool mark in tools/list. On top of that it gives each holder a fence and
-cancels a handler whose key was taken over, and it ships a conformance suite
-for stores.
+**Where it is better.** Of the tools read here, it is the only one that asks the
+provider about an unknown outcome, that refuses a key whose record is gone instead of
+running it again or keeping records for good, and whose key also covers a call that
+stops to ask for input. It is also the only one that offers exactly-once writes on
+SQLite as well as PostgreSQL. With `sqlitestore` it is clean or honest in every
+scenario of the table above.
 
-**Where it is equal.** In scenarios a, b, e and g the careful rivals are as
-clean. Nothing here beats a tool that already deduplicates by a natural key.
+**Where it is equal.** mcp-once gives the same guarantees across a crash, for tools
+that write to PostgreSQL, forward a key or can do neither. mcp-retry-safe also looks up
+an outcome by its key with a digest. In scenarios a, b, e and g the careful rivals are
+as clean. Nothing here beats a tool that already deduplicates by a natural key.
 
-**Where it is worse.** `MemoryStore` forgets every key on a restart, so a retry
-after a crash runs again (d1), where mcp-redoubt's on-disk store does not.
-`sqlitestore` closes that gap at a price: two synced writes, about 8 ms a call
-here, and one machine, because SQLite's locks need a local disk. Replicas on
-several machines need a `Store` on a shared database, which this library leaves
-to the user; `storetest` checks one. And the default takeover policy reports
-some calls as outcome unknown that never acted (the crash table above).
+**Where it is worse.**
 
-**What it does not promise.** At most one run per key, per scope, for as long
-as the key's record lives (`TTL`, 24 hours by default), when every replica
-shares one linearizable store. A retry after the TTL runs again. The effect
-itself happens exactly once only if the handler's write commits together with
-the store's record, or the handler passes the key or fence to a backend that
-deduplicates.
+- There is no Redis or DynamoDB store. mcp-retry-safe has both.
+- mcp-retry-safe prepared a server for recorded runs of the shared lost-response
+  contract. Here the contract is only followed in shape (`TestLostResponseContract`),
+  with a restart in place of its 24-hour wait.
+- `MemoryStore` forgets every key on a restart, so a retry after a crash runs again
+  (d1).
+- The default reports some calls as outcome unknown that never acted.
+
+**What it does not promise.** At most one run per key, per scope, for as long as the
+key's record lives, when every server shares one linearizable store. A retry that comes
+later is refused if its key says when it was made, and runs again if not. A PostgreSQL
+failover that loses committed transactions loses keys with them. A `Check` that rules a
+call out while its request is still travelling lets the tool act twice.
 
 ## Adversarial review
 
@@ -192,7 +238,7 @@ break it found. All 22 are kept in `regression_test.go`.
 | 8 | default options shared one namespace across callers | `Scope` is required; `SingleTenant` is explicit |
 | 9 | setting `_meta` changed the handler's own result, leaking the key | results copied first |
 | 10 | the same, as a data race | fixed with 9 |
-| 11 | keys whose holder vanished were never swept | expiry heap with `LapsedRetention` |
+| 11 | keys whose holder vanished were never swept | a vanished holder's key is swept after `TTL` |
 | 12 | stored results had no size bound | `MaxResultBytes`, `MaxEntries`, `ErrStoreFull` |
 | 13 | a retry after the TTL ran again silently | accepted limit, documented (test skipped) |
 | 14 | keys derived from arguments swallowed an intended second call | `StepKey(run, step)` |
@@ -222,23 +268,27 @@ A second review attacked the library again once it had `sqlitestore`.
 ## Caveats
 
 - Rival rows are models of their policies, not runs of their code.
-- All runs use the SDK's in-memory transport on one machine, so there is no
-  real network latency, and the slow-handler and rival tables depend on timing
+- All tables but those of the killed servers use the SDK's in-memory transport on one
+  machine, so there is no real network latency, and the slow-handler and rival tables depend on timing
   as well as on seeds.
 - The volumes are small (1,000 to 5,000 calls per row). They show which
   failures a policy allows, not how often they happen in production.
 - Times in `rivalbench` are scaled 1:100 so the run takes minutes. Disk writes
   are not scaled, so the SQLite row waits for its disk 100 times longer,
   relative to its timeouts, than a real server would.
-- Killing a process was tested. Cutting the power was not.
+- Killing a server was tested. Cutting the power was not, and neither was failing over
+  a PostgreSQL cluster.
 
 ## Reproduce
 
 ```
-go test -race ./...
+go test -race ./...                       # with IDEMPOTENCY_TEST_POSTGRES=postgres://... for PostgreSQL
+go test -run 'Kill' -v ./internal/killtest
+EXPLORE=full go test -run TestEveryInterleaving -v .
+go run ./internal/mutate
 go test -run TestCrashPoints -v .
 go run ./cmd/faultbench -orders 1000 -seeds 5
 go run ./cmd/faultbench -orders 600 -seeds 3 -drop 0 -lose 0 -slow 20ms -timeout 10ms
 go run ./cmd/rivalbench -seeds 5 -n 200
-go test -run '^$' -bench . . ./sqlitestore
+go test -run '^$' -bench . . ./sqlitestore ./postgresstore
 ```

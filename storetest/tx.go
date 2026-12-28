@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -82,8 +83,8 @@ func commitKeepsBoth(t *testing.T, s idempotency.TxStore, e Effects) {
 	if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatalf("Rollback after Commit: %v", err)
+	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("Rollback after Commit: %v, want sql.ErrTxDone", err)
 	}
 	effects(t, e, 1)
 	r, tx, err := s.Begin(ctx, "k", "fp", time.Minute, ttl)
@@ -155,16 +156,23 @@ func duplicateDoesNotRun(t *testing.T, s idempotency.TxStore, e Effects) {
 	// Depending on the database, a duplicate is told at once or has to wait.
 	dctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	if r, dup, err := s.Begin(dctx, "k", "fp", time.Minute, ttl); dup != nil || (err == nil && r.State != idempotency.InFlight) {
+	if r, dup, err := s.Begin(dctx, "k", "fp", time.Minute, ttl); dup != nil || !waitsOrSays(dctx, r, err) {
 		t.Fatalf("duplicate Begin: %+v, %v, %v", r, dup, err)
 	}
-	if r, err := s.Acquire(dctx, "k", "fp", lease, ttl); err == nil && r.State != idempotency.InFlight {
-		t.Fatalf("duplicate Acquire: %+v", r)
+	if r, err := s.Acquire(dctx, "k", "fp", lease, ttl); !waitsOrSays(dctx, r, err) {
+		t.Fatalf("duplicate Acquire: %+v, %v", r, err)
 	}
 	if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	effects(t, e, 1)
+	expect(t, s, "k", "fp", idempotency.Done)
+}
+
+// waitsOrSays reports whether a store answered a duplicate rightly: that the key
+// is held, or nothing until the context ended.
+func waitsOrSays(ctx context.Context, r idempotency.Record, err error) bool {
+	return err == nil && r.State == idempotency.InFlight || err != nil && ctx.Err() != nil
 }
 
 func lookupSeesHolder(t *testing.T, s idempotency.TxStore, e Effects) {
@@ -172,8 +180,8 @@ func lookupSeesHolder(t *testing.T, s idempotency.TxStore, e Effects) {
 	insert(t, tx, e)
 	lctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	if r, err := s.Lookup(lctx, "k"); err == nil && r.State != idempotency.InFlight {
-		t.Fatalf("Lookup while a transaction holds the key: %v", r.State)
+	if r, err := s.Lookup(lctx, "k"); !waitsOrSays(lctx, r, err) {
+		t.Fatalf("Lookup while a transaction holds the key: %v, %v", r.State, err)
 	}
 	tx.Rollback()
 	state(t, s, "k", idempotency.Free)
@@ -197,7 +205,9 @@ func toolCommits(t *testing.T, s idempotency.TxStore, e Effects) {
 	if err := tx.SQL().Commit(); err != nil {
 		t.Fatal(err)
 	}
-	tx.Rollback()
+	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("Rollback after the tool committed: %v, want sql.ErrTxDone", err)
+	}
 	r, tx, err := s.Begin(ctx, "crashed", "fp", time.Minute, ttl)
 	if err != nil || !r.TakenOver {
 		t.Fatalf("Begin after a crash: %+v, %v", r, err)

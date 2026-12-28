@@ -154,7 +154,7 @@ func TestErrorResultsAreNotStored(t *testing.T) {
 		}
 		return res
 	}
-	if r := call(); !r.IsError || r.Meta[MetaStatus] != StatusExecuted {
+	if r := call(); !r.IsError || r.Meta[MetaStatus] != StatusReleased {
 		t.Fatalf("first: %+v", r)
 	}
 	if r := call(); r.IsError || r.Meta[MetaStatus] != StatusExecuted {
@@ -466,7 +466,7 @@ func TestReleaseFailure(t *testing.T) {
 	for _, tc := range []struct {
 		fails           int
 		status, outcome string
-	}{{2, StatusExecuted, "released"}, {3, StatusUnrecorded, "unrecorded"}} {
+	}{{2, StatusReleased, "released"}, {3, StatusUnrecorded, "unrecorded"}} {
 		var last DedupeEvent
 		h := Dedupe(&releaseFails{NewMemoryStore(), tc.fails}, DedupeOptions{Scope: SingleTenant, OnEvent: func(e DedupeEvent) { last = e }})(
 			func(context.Context, string, mcp.Request) (mcp.Result, error) {
@@ -540,8 +540,12 @@ type stolenStore struct{ *MemoryStore }
 
 func (stolenStore) Extend(context.Context, string, string, time.Duration) error { return ErrNotHolder }
 
+func (stolenStore) Complete(context.Context, string, string, []byte, time.Duration) error {
+	return ErrNotHolder
+}
+
 // When another call takes the key, the running handler is told to stop and
-// its caller is told the outcome is unknown, not "executed".
+// its caller is told to ask again, not "executed".
 func TestLeaseLossCancelsHandler(t *testing.T) {
 	mw := Dedupe(stolenStore{NewMemoryStore()}, DedupeOptions{Scope: SingleTenant, Effects: map[string]Effect{"x": Repeatable}, Lease: 15 * time.Millisecond})
 	var cause error
@@ -556,7 +560,7 @@ func TestLeaseLossCancelsHandler(t *testing.T) {
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: "k"}}}
 	_, err := h(t.Context(), "tools/call", req)
 	var we *jsonrpc.Error
-	if !errors.Is(cause, ErrLeaseLost) || !errors.As(err, &we) || we.Code != CodeOutcomeUnknown {
+	if !errors.Is(cause, ErrLeaseLost) || !errors.As(err, &we) || we.Code != CodeInProgress {
 		t.Fatalf("cause %v, err %v", cause, err)
 	}
 }

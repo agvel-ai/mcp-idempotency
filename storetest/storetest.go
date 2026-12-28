@@ -152,7 +152,7 @@ func noTakeoverForOtherCall(t *testing.T, s idempotency.Store) {
 	mustAcquire(t, s, "k", "fp")
 	time.Sleep(2 * lease)
 	// A different call reusing the key must not inherit a lapsed hold.
-	if r := expect(t, s, "k", "other", idempotency.InFlight); r.Fingerprint != "fp" {
+	if r := expect(t, s, "k", "other", idempotency.Lapsed); r.Fingerprint != "fp" {
 		t.Fatalf("fingerprint %q", r.Fingerprint)
 	}
 }
@@ -313,31 +313,82 @@ func lookup(t *testing.T, s idempotency.Store) {
 }
 
 func resolve(t *testing.T, s idempotency.Store) {
-	refused := func(key, old string) {
+	refused := func(why string, old idempotency.Record) {
 		t.Helper()
-		if err := s.Resolve(ctx, key, []byte(old), []byte("new"), ttl); !errors.Is(err, idempotency.ErrNotHolder) {
-			t.Fatalf("Resolve(%q, %q): %v, want ErrNotHolder", key, old, err)
+		if err := s.Resolve(ctx, "k", old, []byte("new")); !errors.Is(err, idempotency.ErrNotHolder) {
+			t.Fatalf("Resolve %s: %v, want ErrNotHolder", why, err)
 		}
 	}
-	refused("k", "")
-	r := mustAcquire(t, s, "k", "fp")
-	refused("k", "")
+	resolved := func(old idempotency.Record, result []byte) {
+		t.Helper()
+		if err := s.Resolve(ctx, "k", old, result); err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+	}
+	hold := func() idempotency.Record {
+		t.Helper()
+		r, err := s.Acquire(ctx, "k", "fp", time.Hour, ttl)
+		if err != nil || r.State != idempotency.Acquired {
+			t.Fatalf("Acquire: %+v, %v", r, err)
+		}
+		return r
+	}
+	extend := func(r idempotency.Record, lease time.Duration) {
+		t.Helper()
+		if err := s.Extend(ctx, "k", r.Token, lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused("without a record", idempotency.Record{State: idempotency.Done})
+	refused("of a free key", state(t, s, "k", idempotency.Free))
+	r := hold()
+	refused("of a held key", state(t, s, "k", idempotency.InFlight))
+	extend(r, 0)
+	lapsed := state(t, s, "k", idempotency.Lapsed)
+	if lapsed.Fence != r.Fence {
+		t.Fatalf("Lookup returned fence %d, want %d", lapsed.Fence, r.Fence)
+	}
+	extend(r, time.Hour)
+	refused("of a key that was renewed since", lapsed)
 	if err := s.Complete(ctx, "k", r.Token, []byte("unknown"), ttl); err != nil {
 		t.Fatal(err)
 	}
-	refused("k", "other")
-	if err := s.Resolve(ctx, "k", []byte("unknown"), []byte("known"), ttl); err != nil {
-		t.Fatal(err)
-	}
+	refused("of a key that was completed since", lapsed)
+	unknown := state(t, s, "k", idempotency.Done)
+	other := unknown
+	other.Result = []byte("other")
+	refused("of another result", other)
+	resolved(unknown, []byte("known"))
 	if d := expect(t, s, "k", "fp", idempotency.Done); string(d.Result) != "known" {
 		t.Fatalf("result %q", d.Result)
 	}
-	refused("k", "unknown")
-	if err := s.Resolve(ctx, "k", []byte("known"), nil, ttl); err != nil {
+	refused("of a result that was replaced", unknown)
+	resolved(state(t, s, "k", idempotency.Done), nil)
+	state(t, s, "k", idempotency.Free)
+
+	// A lapsed hold can be settled too, and then its holder is too late.
+	for _, result := range [][]byte{[]byte("known"), nil} {
+		r = hold()
+		extend(r, 0)
+		resolved(state(t, s, "k", idempotency.Lapsed), result)
+		if err := s.Complete(ctx, "k", r.Token, []byte("late"), ttl); !errors.Is(err, idempotency.ErrNotHolder) {
+			t.Fatalf("late Complete: %v, want ErrNotHolder", err)
+		}
+		if result != nil {
+			resolved(state(t, s, "k", idempotency.Done), nil)
+		}
+	}
+
+	// Resolving does not change how long the key is remembered.
+	const kept = 20 * lease
+	if err := s.Complete(ctx, "k", hold().Token, []byte("unknown"), kept); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(kept / 2)
+	resolved(state(t, s, "k", idempotency.Done), []byte("known"))
+	state(t, s, "k", idempotency.Done)
+	time.Sleep(kept * 3 / 4)
 	state(t, s, "k", idempotency.Free)
-	mustAcquire(t, s, "k", "fp")
 }
 
 func tellsTime(t *testing.T, s idempotency.Store) {

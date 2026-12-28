@@ -10,21 +10,30 @@
 //     jittered backoff, attaches an idempotency key to every call that is not
 //     read-only, and refuses to retry a call whose outcome is unknown unless a
 //     retry is provably safe: the tool is read-only or idempotent by its
-//     annotations, or the server marks the tool as deduplicated in tools/list. When it cannot retry it
-//     returns an [*OutcomeUnknownError] that carries the key, so the caller can
-//     reconcile later with the same key instead of guessing.
+//     annotations, or the server marks the tool as deduplicated in tools/list.
+//     When it cannot retry, it returns an [*OutcomeUnknownError] that carries
+//     the key, so the caller can reconcile later instead of guessing.
 //
 //   - [Dedupe] is server receiving middleware. A tools/call that carries a key
 //     runs at most once per key while its record lives: concurrent duplicates
 //     wait for the first and get its result, later duplicates get the stored
-//     result, and a key reused with different arguments is rejected. Records
-//     are held under a renewable lease. When a holder vanishes, the next call
-//     with its key is told the outcome is unknown, unless the server opts in
-//     to running it again with [TakeoverRerun].
+//     result, and a key reused with different arguments is rejected.
 //
-// The key travels in the request's _meta under [MetaKey]. Tool handlers can
-// read it with [KeyFromContext] and pass it to a downstream API that has its
-// own idempotency keys, which closes the last gap: a server that crashes after
-// the side effect but before saving the result. [CallInfo.Fence] serves the
-// same purpose for a backend that can refuse stale writers.
+// What can be promised when a server dies in the middle of a call depends on
+// what the tool does, so [DedupeOptions].Effects says it for each tool:
+//
+//   - A [Transactional] tool writes through [TxFromContext] to the store's own
+//     database. Its writes and the record of the call commit together, so they
+//     happen exactly once. It needs a [TxStore]: packages postgresstore and
+//     sqlitestore have one.
+//   - A [Repeatable] tool passes [KeyFromContext] or [CallInfo].Fence to a
+//     backend that acts once for it, and is run again.
+//   - A [OneShot] tool, the default, is never run again. The next call with the
+//     key is told that the outcome is unknown, unless [DedupeOptions].Check can
+//     find it out. [StatusTool] and [ResolveOutcome] help with the rest.
+//
+// The key travels in the request's _meta under [MetaKey]. Make keys with
+// [NewKey], or with [StepKey] from a run made with it: such a key says when it
+// was made, so a retry that comes after the record is gone is refused instead of
+// run again.
 package idempotency

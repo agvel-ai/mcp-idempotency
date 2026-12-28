@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency/internal/jcs"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -112,13 +111,11 @@ func statusOf(rec Record) (CallStatus, error) {
 var ErrNotUnknown = errors.New("idempotency: the outcome of this key is not unknown")
 
 // ResolveOutcome settles a call whose outcome is unknown, for an operator who
-// found out what happened. Later calls with the key get res. If res is nil the
-// call did not happen: the key is forgotten, and the next call with it runs.
-// scope is what [DedupeOptions.Scope] returned for the caller, and ttl is
-// [DedupeOptions.TTL], or 0 for its default.
-func ResolveOutcome(ctx context.Context, store Store, scope, key string, res *mcp.CallToolResult, ttl time.Duration) error {
-	opts := DedupeOptions{TTL: ttl}
-	opts.defaults()
+// found out what happened. Later calls with the key get res, for as long as the
+// server was going to remember the call. If res is nil the call did not happen:
+// the key is forgotten, and the next call with it runs. scope is what
+// [DedupeOptions.Scope] returned for the caller.
+func ResolveOutcome(ctx context.Context, store Store, scope, key string, res *mcp.CallToolResult) error {
 	var data []byte
 	if res != nil {
 		var err error
@@ -132,25 +129,12 @@ func ResolveOutcome(ctx context.Context, store Store, scope, key string, res *mc
 	case err != nil:
 		return err
 	case rec.State == Done && isUnknown(rec.Result):
-		err = store.Resolve(ctx, sk, rec.Result, data, opts.TTL)
-	case rec.State == Lapsed:
-		// No retry has come since the holder vanished.
-		held, aErr := store.Acquire(ctx, sk, rec.Fingerprint, opts.Lease, opts.TTL)
-		switch {
-		case aErr != nil:
-			return aErr
-		case held.State != Acquired:
-			return ErrNotUnknown
-		case res == nil:
-			err = store.Release(ctx, sk, held.Token)
-		default:
-			err = store.Complete(ctx, sk, held.Token, data, opts.TTL)
-		}
+	case rec.State == Lapsed: // no retry has come since the call vanished
 	default:
 		return ErrNotUnknown
 	}
-	if errors.Is(err, ErrNotHolder) {
-		return ErrNotUnknown
+	if err := store.Resolve(ctx, sk, rec, data); !errors.Is(err, ErrNotHolder) {
+		return err
 	}
-	return err
+	return ErrNotUnknown
 }

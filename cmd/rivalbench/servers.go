@@ -154,8 +154,8 @@ func (s *crashStore) Lookup(ctx context.Context, key string) (idempotency.Record
 	return s.cur().Lookup(ctx, key)
 }
 
-func (s *crashStore) Resolve(ctx context.Context, key string, old, res []byte, ttl time.Duration) error {
-	return s.cur().Resolve(ctx, key, old, res, ttl)
+func (s *crashStore) Resolve(ctx context.Context, key string, old idempotency.Record, res []byte) error {
+	return s.cur().Resolve(ctx, key, old, res)
 }
 
 func (s *crashStore) crash(storeKey string) {

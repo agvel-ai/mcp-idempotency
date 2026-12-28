@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -66,6 +68,8 @@ func wantStatus(t *testing.T, res *mcp.CallToolResult, err error, status string)
 	}
 }
 
+func first[T, U any](v T, _ U) T { return v }
+
 func only(e Effect) map[string]Effect { return map[string]Effect{"charge": e} }
 
 func TestTransactionalTool(t *testing.T) {
@@ -77,7 +81,7 @@ func TestTransactionalTool(t *testing.T) {
 			if TxFromContext(ctx) == nil {
 				t.Error("no transaction")
 			}
-			s.write(storeKey("single-tenant", KeyFromContext(ctx)))
+			s.write(storeKey("single-tenant", KeyFromContext(ctx)), "tool")
 			return end()
 		}
 		return d, s
@@ -119,9 +123,35 @@ func TestTransactionalTool(t *testing.T) {
 		d, s := newDirect(t, func() (mcp.Result, error) {
 			return &mcp.CallToolResult{IsError: true, Meta: mcp.Meta{"retryable": true}}, nil
 		})
-		d.call(key)
-		d.call(key)
+		for range 2 {
+			res, err := d.call(key)
+			wantStatus(t, res, err, StatusReleased)
+		}
 		check(t, d, s, 2, 0)
+	})
+	t.Run("commits by itself and fails", func(t *testing.T) {
+		d, s := newDirect(t, nil)
+		sk := storeKey("single-tenant", key)
+		for _, end := range []func() (mcp.Result, error){
+			func() (mcp.Result, error) { return nil, errors.New("no") },
+			func() (mcp.Result, error) {
+				return &mcp.CallToolResult{IsError: true, Meta: mcp.Meta{"retryable": true}}, nil
+			},
+			func() (mcp.Result, error) { return &mcp.CallToolResult{RequestState: "s"}, nil },
+		} {
+			s.MemoryStore.Resolve(t.Context(), sk, first(s.Lookup(t.Context(), sk)), nil)
+			runs, effects := d.runs.Load(), s.committed()
+			d.tool = func(ctx context.Context) (mcp.Result, error) {
+				s.write(sk, "tool")
+				s.commitItself(ctx, sk)
+				return end()
+			}
+			for range 2 {
+				_, err := d.call(key)
+				wantCode(t, err, CodeOutcomeUnknown)
+			}
+			check(t, d, s, runs+1, effects+1)
+		}
 	})
 	t.Run("error", func(t *testing.T) {
 		d, s := newDirect(t, func() (mcp.Result, error) { return nil, errors.New("no") })
@@ -164,6 +194,15 @@ func TestTransactionalTool(t *testing.T) {
 		wantCode(t, err, CodeResultNotKept)
 		check(t, d, s, 1, 1)
 	})
+	t.Run("result not wanted", func(t *testing.T) {
+		d, s := newDirect(t, func() (mcp.Result, error) { return textResult("ok"), nil })
+		d.opts.Cache = func(*mcp.CallToolResult) bool { return false }
+		res, err := d.call(key)
+		wantStatus(t, res, err, StatusExecuted)
+		_, err = d.call(key)
+		wantCode(t, err, CodeResultNotKept)
+		check(t, d, s, 1, 1)
+	})
 	t.Run("commit fails", func(t *testing.T) {
 		d, s := newDirect(t, func() (mcp.Result, error) { return textResult("ok"), nil })
 		fail := true
@@ -187,7 +226,7 @@ func TestTransactionalTool(t *testing.T) {
 		d, s := newDirect(t, nil)
 		d.opts.Lease = 40 * time.Millisecond
 		d.tool = func(ctx context.Context) (mcp.Result, error) {
-			s.write(storeKey("single-tenant", key))
+			s.write(storeKey("single-tenant", key), "tool")
 			<-ctx.Done()
 			return &mcp.CallToolResult{IsError: true}, nil // as AddTool does
 		}
@@ -280,6 +319,185 @@ func TestCheck(t *testing.T) {
 	})
 }
 
+// A call that stalls between taking its key and running the tool may not run it
+// once the key could have been taken over, whatever a Check says meanwhile.
+func TestStallBeforeTool(t *testing.T) {
+	sk := storeKey("single-tenant", "k")
+	for _, effect := range []Effect{OneShot, Repeatable} {
+		for _, check := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				s := &stallsAfterAcquire{MemoryStore: NewMemoryStore()}
+				d := &direct{t: t, store: s, opts: DedupeOptions{Effects: only(effect)}}
+				d.tool = func(context.Context) (mcp.Result, error) { return textResult("ok"), nil }
+				if check {
+					d.opts.Check = func(context.Context, *mcp.CallToolRequest, CallInfo) (Verdict, error) {
+						return Verdict{Finding: DidNotHappen}, nil
+					}
+				}
+				var second error
+				s.stall = func() {
+					time.Sleep(time.Minute)
+					_, second = d.call("k")
+				}
+				_, err := d.call("k")
+				wantCode(t, err, CodeInProgress)
+				runsAgain := effect == Repeatable || check
+				if want := map[bool]int64{true: 1, false: 0}[runsAgain]; d.runs.Load() != want {
+					t.Fatalf("%d runs, want %d (second call: %v)", d.runs.Load(), want, second)
+				}
+				if !runsAgain {
+					// The second call was told that the outcome is unknown. The
+					// first one knows better by now.
+					wantCode(t, second, CodeOutcomeUnknown)
+					if r, _ := s.Lookup(t.Context(), sk); r.State != Free {
+						t.Fatalf("the key is %v", r.State)
+					}
+				}
+			})
+		}
+	}
+}
+
+type stallsAfterAcquire struct {
+	*MemoryStore
+	stall func()
+}
+
+func (s *stallsAfterAcquire) Acquire(ctx context.Context, key, fp string, lease, keep time.Duration) (Record, error) {
+	r, err := s.MemoryStore.Acquire(ctx, key, fp, lease, keep)
+	if stall := s.stall; stall != nil {
+		s.stall = nil
+		stall()
+	}
+	return r, err
+}
+
+// A handler that another call could replace is stopped once its lease must have
+// lapsed, even if the store cannot say so.
+func TestStoreOutageCancelsHandler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &cannotExtend{NewMemoryStore()}
+		d := &direct{t: t, store: s, opts: DedupeOptions{Effects: only(Repeatable), Lease: 30 * time.Second}}
+		start := time.Now()
+		d.tool = func(ctx context.Context) (mcp.Result, error) {
+			<-ctx.Done()
+			if d := time.Since(start); d < 20*time.Second || d > 40*time.Second || context.Cause(ctx) != ErrLeaseLost {
+				t.Errorf("stopped after %v: %v", d, context.Cause(ctx))
+			}
+			return nil, ctx.Err()
+		}
+		_, err := d.call("k")
+		wantCode(t, err, CodeInProgress)
+	})
+}
+
+type cannotExtend struct{ *MemoryStore }
+
+func (cannotExtend) Extend(context.Context, string, string, time.Duration) error {
+	return errors.New("store is down")
+}
+
+// A Repeatable tool that fails partway is run again; another is not.
+func TestPartialFailure(t *testing.T) {
+	d := &direct{t: t, store: NewMemoryStore(), opts: DedupeOptions{Effects: only(Repeatable)}}
+	d.tool = func(ctx context.Context) (mcp.Result, error) {
+		if info, _ := InfoFromContext(ctx); !info.TakenOver {
+			return nil, errors.New("provider timed out")
+		}
+		return textResult("ok"), nil
+	}
+	_, err := d.call("k")
+	wantCode(t, err, CodeInProgress)
+	res, err := d.call("k")
+	wantStatus(t, res, err, StatusExecuted)
+	if d.runs.Load() != 2 {
+		t.Fatalf("%d runs", d.runs.Load())
+	}
+}
+
+// A caller that is gone before the tool runs leaves nothing behind.
+func TestCallerGoneBeforeTool(t *testing.T) {
+	s := &stallsAfterAcquire{MemoryStore: NewMemoryStore()}
+	ctx, cancel := context.WithCancel(t.Context())
+	s.stall = cancel
+	runs := 0
+	h := Dedupe(s, DedupeOptions{Scope: SingleTenant})(func(context.Context, string, mcp.Request) (mcp.Result, error) {
+		runs++
+		return textResult("ok"), nil
+	})
+	_, err := h(ctx, "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge", Meta: mcp.Meta{MetaKey: "k"}}})
+	wantCode(t, err, CodeNotStarted)
+	if runs != 0 || s.Len() != 0 {
+		t.Fatalf("%d runs, %d keys", runs, s.Len())
+	}
+}
+
+// Starting an input-required flow over, after one of its later rounds vanished,
+// takes that round over.
+func TestInputFlowStartedOver(t *testing.T) {
+	for _, effect := range []Effect{OneShot, Repeatable} {
+		s := NewMemoryStore()
+		rounds := 0
+		h := Dedupe(s, DedupeOptions{Scope: SingleTenant, InFlightWait: time.Millisecond, Effects: only(effect)})(
+			func(_ context.Context, _ string, req mcp.Request) (mcp.Result, error) {
+				rounds++
+				if req.(*mcp.CallToolRequest).Params.RequestState == "" {
+					return &mcp.CallToolResult{RequestState: "s"}, nil
+				}
+				if rounds == 2 {
+					sk := storeKey("single-tenant", "k")
+					expireHold(t, s, sk) // the server stalls and dies here
+					runtime.Goexit()
+				}
+				return textResult("ok"), nil
+			})
+		round := func(state string) (res mcp.Result, err error) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				res, err = h(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge",
+					RequestState: state, Meta: mcp.Meta{MetaKey: "k"}}})
+			}()
+			<-done
+			return res, err
+		}
+		round("")
+		round("s")
+		res, err := round("")
+		if effect == OneShot {
+			wantCode(t, err, CodeOutcomeUnknown)
+			continue
+		}
+		if ctr, ok := res.(*mcp.CallToolResult); err != nil || !ok || ctr.RequestState != "s" {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		res, err = round("s")
+		wantStatus(t, res.(*mcp.CallToolResult), err, StatusExecuted)
+	}
+}
+
+// A lost answer to a Release must not turn a freed key into a lost one.
+func TestLostAnswerToRelease(t *testing.T) {
+	s := &losesReleaseAnswer{MemoryStore: NewMemoryStore()}
+	d := &direct{t: t, store: s, tool: func(context.Context) (mcp.Result, error) { return &mcp.CallToolResult{RequestState: "s"}, nil }}
+	if res, err := d.call("k"); err != nil || res.RequestState != "s" {
+		t.Fatalf("%+v, %v", res, err)
+	}
+}
+
+type losesReleaseAnswer struct {
+	*MemoryStore
+	n int
+}
+
+func (s *losesReleaseAnswer) Release(ctx context.Context, key, token string) error {
+	err := s.MemoryStore.Release(ctx, key, token)
+	if s.n++; s.n == 1 {
+		return errors.New("connection lost")
+	}
+	return err
+}
+
 // While a call checks on an earlier one, its own lease runs out and another call
 // takes the key. It must not run the tool then.
 func TestCheckOutlastsLease(t *testing.T) {
@@ -337,7 +555,7 @@ func TestLateFinish(t *testing.T) {
 			if freed {
 				// An operator says it did not happen, and another call with the
 				// key vanishes too.
-				if err := ResolveOutcome(ctx, s, "single-tenant", "k", nil, 0); err != nil {
+				if err := ResolveOutcome(ctx, s, "single-tenant", "k", nil); err != nil {
 					t.Fatal(err)
 				}
 				r, _ := s.Acquire(ctx, sk, fp, time.Minute, time.Hour)
@@ -419,6 +637,11 @@ func TestOldKeyIsNotRunAgain(t *testing.T) {
 	if u, ok := errors.AsType[*OutcomeUnknownError](err); !ok || u.Reason != "key expired" || u.Attempts != 1 {
 		t.Fatalf("%v", err)
 	}
+	// Raising TTL does not make old keys good again, if MaxKeyAge says so.
+	d.opts.TTL, d.opts.MaxKeyAge = 7*24*time.Hour, 24*time.Hour
+	_, err = d.call(key)
+	wantCode(t, err, CodeKeyExpired)
+	d.opts.TTL, d.opts.MaxKeyAge = 24*time.Hour, 0
 	// Near the edge, clocks that differ must not make a call run twice: the
 	// key is refused while a record made with it could still be there.
 	shift = 24*time.Hour - 4*time.Minute
@@ -519,7 +742,7 @@ func TestResolveOutcome(t *testing.T) {
 		}
 		resolve := func(key string, res *mcp.CallToolResult, want error) {
 			t.Helper()
-			if err := ResolveOutcome(ctx, s, "single-tenant", key, res, 0); !errors.Is(err, want) {
+			if err := ResolveOutcome(ctx, s, "single-tenant", key, res); !errors.Is(err, want) {
 				t.Fatalf("lapsed %v, %s: %v, want %v", lapsed, key, err, want)
 			}
 		}

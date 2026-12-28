@@ -22,15 +22,17 @@ import (
 const CapabilityKey = "idempotency"
 
 // ErrLeaseLost is the cause set on a handler's context when the call's key
-// was taken over by another call while the handler ran. The handler should
+// was taken over by another call while the handler ran, or may have been
+// because the store could not be reached for a whole lease. The handler should
 // stop: whatever it does next may duplicate its successor's work. A handler
 // that writes to a resource should pass [CallInfo.Fence] with the write, so
 // the resource itself can refuse a stale holder.
 var ErrLeaseLost = errors.New("idempotency: lease lost to another call")
 
 // Effect says how a tool acts on the world, which decides what [Dedupe] can
-// promise when the server running a call vanishes: its process dies, or stalls
-// past the lease.
+// promise when a call vanishes: its process dies, or stalls past the lease. It
+// also decides what a call that fails partway leaves behind. If you change a
+// tool's effect, calls that vanished before are treated by the new one.
 type Effect int
 
 const (
@@ -40,13 +42,14 @@ const (
 	OneShot Effect = iota
 	// Repeatable tools are safe to run again with the same key, because they
 	// pass [CallInfo.Key] or [CallInfo.Fence] to a backend that acts once
-	// for it. A vanished call is run again, with [CallInfo.TakenOver] set
-	// and a higher fence.
+	// for it. A call that vanished or failed partway is run again, with
+	// [CallInfo.TakenOver] set and a higher fence.
 	Repeatable
 	// Transactional tools act only through [TxFromContext], in the store's
 	// own database. Their writes and the record of the call commit together,
-	// so the effect happens exactly once wherever a server dies. The store
-	// must be a [TxStore].
+	// so the effect happens exactly once wherever a server dies. A call that
+	// asks for more input keeps nothing it wrote. The store must be a
+	// [TxStore].
 	Transactional
 )
 
@@ -67,9 +70,10 @@ const (
 	// Happened: the call took effect.
 	Happened
 	// DidNotHappen: the call did not take effect and no longer can. The tool
-	// is run again. A request the first call sent may still be on its way to
-	// the provider, so finding nothing there is not enough on its own: wait
-	// out the time such a request can take, or answer Unsure.
+	// is run again. The first call's server may have stalled just before it
+	// sent the request, or the request may still be on its way, so finding
+	// nothing at the provider is not enough on its own: wait out the time
+	// that can take, or answer Unsure.
 	DidNotHappen
 )
 
@@ -105,13 +109,19 @@ type DedupeOptions struct {
 	Check func(ctx context.Context, req *mcp.CallToolRequest, info CallInfo) (Verdict, error)
 	// RequireTimedKeys refuses a key that does not say when it was made (see
 	// [KeyTime]), or that comes from a clock running ahead of the store's by
-	// more than 5 minutes, or a quarter of TTL if that is less. Without it,
+	// more than 5 minutes, or a quarter of MaxKeyAge if that is less. Without it,
 	// a retry with such a key that arrives after TTL runs the call again.
 	RequireTimedKeys bool
 	// TTL is how long a call is remembered. A retry that comes later is
 	// refused with [CodeKeyExpired] if its key says when it was made, and
 	// runs the call again if not. Default 24h.
+	//
+	// If you raise it for a store in use, set MaxKeyAge to the old TTL until
+	// the new one has passed: calls made before are forgotten by the old one.
 	TTL time.Duration
+	// MaxKeyAge is how old a key without a record may be, if it says when it
+	// was made. Default, and at most, TTL.
+	MaxKeyAge time.Duration
 	// Lease is how long a holder may go without renewing before another
 	// call may take its key over. The middleware renews it while the
 	// handler runs, so it lapses only when the process dies or stalls.
@@ -129,7 +139,9 @@ type DedupeOptions struct {
 	// keep every result except an error that sets _meta "retryable": true,
 	// which is how a tool says it did nothing and may be called again. An
 	// ordinary error result is kept, because the tool may have acted
-	// before it failed. Input-required results are never kept.
+	// before it failed. Input-required results are never kept. A
+	// Transactional call that succeeded is remembered either way: a retry
+	// gets [CodeResultNotKept].
 	Cache func(res *mcp.CallToolResult) bool
 	// OnEvent, if set, is called for every keyed call with what happened.
 	OnEvent func(DedupeEvent)
@@ -153,6 +165,9 @@ type DedupeEvent struct {
 func (o *DedupeOptions) defaults() {
 	if o.TTL <= 0 {
 		o.TTL = 24 * time.Hour
+	}
+	if o.MaxKeyAge <= 0 || o.MaxKeyAge > o.TTL {
+		o.MaxKeyAge = o.TTL
 	}
 	if o.Lease <= 0 {
 		o.Lease = 30 * time.Second
@@ -365,9 +380,10 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 		return c.serveTx(ctx)
 	}
 	for {
+		began := time.Now()
 		rec, err := c.store.Acquire(ctx, c.storeKey, c.fp, c.opts.Lease, c.opts.TTL)
 		if err != nil {
-			return nil, c.notStarted(err)
+			return nil, c.unavailable(err)
 		}
 		if rec.State == Acquired {
 			if err := c.misdated(rec); err != nil {
@@ -375,7 +391,7 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 				c.persist(ctx, func(ctx context.Context) error { return c.store.Release(ctx, c.storeKey, rec.Token) })
 				return nil, err
 			}
-			return c.run(ctx, rec)
+			return c.run(ctx, rec, began)
 		}
 		if res, err, answered := c.answer(ctx, rec); answered {
 			return res, err
@@ -416,16 +432,24 @@ func (c *call) answer(ctx context.Context, rec Record) (res mcp.Result, err erro
 			return nil, err, true
 		}
 		return nil, nil, false
+	case Lapsed:
+		// This starts an input-required flow over, one of whose later rounds
+		// vanished. Take that round over.
+		c.fp = rec.Fingerprint
+		return nil, nil, false
 	}
 	return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "store returned an invalid state"}, true
 }
 
 // The errors of a keyed call.
 
-func (c *call) notStarted(err error) error {
+func (c *call) unavailable(err error) error {
+	return c.notStarted("idempotency store unavailable, the call was not run: " + err.Error())
+}
+
+func (c *call) notStarted(why string) error {
 	c.event("not-started")
-	return withRetryAfter(CodeNotStarted, c.opts.InFlightWait,
-		"idempotency store unavailable, the call was not run: "+err.Error())
+	return withRetryAfter(CodeNotStarted, c.opts.InFlightWait, why)
 }
 
 func (c *call) inProgress(why string) error {
@@ -440,7 +464,7 @@ func (c *call) unknown(what string) error {
 
 // unsettled is unknown, unless a retry can find out more.
 func (c *call) unsettled(what string) error {
-	if c.effect == OneShot && c.opts.Check != nil {
+	if !c.runsOnce() {
 		return c.inProgress(fmt.Sprintf("the call with %s %q %s; call again with the same key to learn the outcome", MetaKey, c.key, what))
 	}
 	return c.unknown(what)
@@ -454,18 +478,18 @@ func (c *call) notKept() error {
 // misdated returns an error if a key that was just acquired may have been used
 // before without the store remembering it.
 //
-// A record is kept for at least TTL after its key was made. The key's own time
-// may be off by the skew between the clocks of its maker and the store, so a
-// record is sure to exist only until TTL less the skew. Both times here are
+// A record is kept for at least MaxKeyAge after its key was made. The key's own
+// time may be off by the skew between the clocks of its maker and the store, so a
+// record is sure to exist only until MaxKeyAge less the skew. Both times here are
 // thus taken from those two clocks; the server's own does not matter.
 func (c *call) misdated(rec Record) error {
 	made, ok := KeyTime(c.key)
 	if !ok || rec.TakenOver {
 		return nil
 	}
-	skew := min(5*time.Minute, c.opts.TTL/4)
+	skew := min(5*time.Minute, c.opts.MaxKeyAge/4)
 	switch age := rec.Now.Sub(made); {
-	case age > c.opts.TTL-skew:
+	case age > c.opts.MaxKeyAge-skew:
 		c.event("expired")
 		return &jsonrpc.Error{Code: CodeKeyExpired,
 			Message: fmt.Sprintf("%s %q is older than this server remembers; whether an earlier call with it ran is unknown, and this one was not run", MetaKey, c.key)}
@@ -524,28 +548,36 @@ func (c *call) storeCtx(ctx context.Context) (context.Context, context.CancelFun
 func (c *call) runsOnce() bool { return c.effect == OneShot && c.opts.Check == nil }
 
 // renew keeps the lease alive until stop is called, so that a slow handler is
-// not mistaken for a dead one. If the key is taken over anyway (the process
-// stalled past the lease), it cancels the handler, unless the call that took
-// the key will not run the tool.
-func (c *call) renew(ctx context.Context, token string, cancelHandler context.CancelCauseFunc) (stop func()) {
+// not mistaken for a dead one. The lease was last renewed at held or later. If
+// the key is taken over anyway (the process stalled past the lease), or may have
+// been (the store cannot be reached), it cancels the handler, unless a call that
+// takes the key will not run the tool.
+func (c *call) renew(ctx context.Context, token string, held time.Time, cancelHandler context.CancelCauseFunc) (stop func()) {
 	quit := make(chan struct{})
 	done := make(chan struct{})
+	period := max(c.opts.Lease/3, time.Millisecond)
 	go func() {
 		defer close(done)
-		t := time.NewTicker(max(c.opts.Lease/3, time.Millisecond))
+		t := time.NewTicker(period)
 		defer t.Stop()
 		for {
 			select {
 			case <-quit:
 				return
 			case <-t.C:
-				sctx, cancel := c.storeCtx(ctx)
+				began := time.Now()
+				// Give up on the store no later than the lease ends.
+				sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(c.opts.Lease-elapsed(held), period))
 				err := c.store.Extend(sctx, c.storeKey, token, c.opts.Lease)
 				cancel()
-				if errors.Is(err, ErrNotHolder) {
-					if !c.runsOnce() {
-						cancelHandler(ErrLeaseLost)
-					}
+				lost := errors.Is(err, ErrNotHolder)
+				if err == nil {
+					held = began
+				}
+				if !c.runsOnce() && (lost || elapsed(held) >= c.opts.Lease) {
+					cancelHandler(ErrLeaseLost)
+				}
+				if lost {
 					return
 				}
 				select {
@@ -559,13 +591,20 @@ func (c *call) renew(ctx context.Context, token string, cancelHandler context.Ca
 	return sync.OnceFunc(func() { close(quit); <-done })
 }
 
+// elapsed is the time since t, by whichever of the two clocks says more: the
+// monotonic one stands still while the machine sleeps.
+func elapsed(t time.Time) time.Duration {
+	now := time.Now()
+	return max(now.Sub(t), now.Round(0).Sub(t.Round(0)))
+}
+
 // run runs the tool, or settles the call that vanished before it, while
-// holding the key under rec.
-func (c *call) run(ctx context.Context, rec Record) (mcp.Result, error) {
+// holding the key under rec, which was acquired at began or later.
+func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result, error) {
 	info := CallInfo{Key: c.key, TakenOver: rec.TakenOver, Fence: rec.Fence}
 	hctx, cancelHandler := context.WithCancelCause(context.WithValue(ctx, infoCtx, info))
 	defer cancelHandler(nil)
-	stopRenewing := c.renew(ctx, rec.Token, cancelHandler)
+	stopRenewing := c.renew(ctx, rec.Token, began, cancelHandler)
 	finished := false
 	defer func() {
 		stopRenewing()
@@ -576,6 +615,9 @@ func (c *call) run(ctx context.Context, rec Record) (mcp.Result, error) {
 		}
 	}()
 
+	// A stall since the key was acquired, or while checking on an earlier
+	// call, may have cost this call its key.
+	renew := elapsed(began) > c.opts.Lease/2
 	if rec.TakenOver {
 		c.event("taken-over")
 		if c.effect == OneShot {
@@ -584,36 +626,38 @@ func (c *call) run(ctx context.Context, rec Record) (mcp.Result, error) {
 				finished = true
 				return res, err
 			}
+			renew = true
 		}
+	}
+	if err := c.ready(ctx, rec, renew, stopRenewing); err != nil {
+		finished = true
+		return nil, err
 	}
 
 	res, err := c.next(hctx, c.method, c.req)
 	finished = true
 	stopRenewing()
 
-	if errors.Is(context.Cause(hctx), ErrLeaseLost) {
-		// Another call holds the key now and may run the tool too.
-		c.event("lease-lost")
-		return nil, c.unknown("lost its lease to another call while running")
-	}
-
+	const lost = "lost its lease to another call while running"
 	ctr, _ := res.(*mcp.CallToolResult)
-	cancelled := ctx.Err() != nil
 	switch {
 	case ctr != nil && err == nil && !asksForInput(ctr) && !c.opts.Cache(ctr):
 		// The tool says it did nothing and may be called again, whether
 		// or not the caller is still waiting.
-		if c.release(ctx, rec.Token) == errUnrecorded {
+		switch c.release(ctx, rec) {
+		case errLost:
+			return nil, c.unsettled(lost)
+		case errUnrecorded:
 			return withStatus(ctr, c.key, StatusUnrecorded), nil
 		}
-		return withStatus(ctr, c.key, StatusExecuted), nil
-	case cancelled && (err != nil || ctr == nil || ctr.IsError),
+		return withStatus(ctr, c.key, StatusReleased), nil
+	case hctx.Err() != nil && (err != nil || ctr == nil || ctr.IsError),
 		err != nil && !refused(err):
 		// Cancelled mid-run, or failed in a way that says nothing about
-		// whether it acted. A retry must not run it again, and the caller
-		// must not read the error as "it did not happen".
+		// whether it acted. The caller must not read the error as "it did
+		// not happen".
 		if c.interrupted(ctx, rec) == errLost {
-			return nil, c.unknown("lost its lease to another call while running")
+			return nil, c.unsettled(lost)
 		}
 		return nil, c.unsettled("failed partway: " + errString(err, ctr))
 	case err == nil && ctr == nil:
@@ -621,25 +665,60 @@ func (c *call) run(ctx context.Context, rec Record) (mcp.Result, error) {
 		// accepted and may be running. It cannot be replayed, but a retry
 		// must not start it again.
 		if c.finish(ctx, rec, resultNotKept, "not-kept") == errLost {
-			return nil, c.unknown("lost its lease to another call while running")
+			return nil, c.unsettled(lost)
 		}
 		return res, nil
 	case err != nil || asksForInput(ctr):
 		// The call was refused before it ran, or asks for more input.
-		if c.release(ctx, rec.Token) == errUnrecorded && err == nil {
-			// The answer to its question would be refused as a conflict.
-			return nil, c.unknown("asked for input, but the store could not free its key")
+		switch c.release(ctx, rec) {
+		case errLost:
+			return nil, c.unsettled(lost)
+		case errUnrecorded:
+			if err == nil {
+				// The answer to its question would be refused as a conflict.
+				return nil, c.unknown("asked for input, but the store could not free its key")
+			}
 		}
 		return res, err
 	}
 	data, outcome := c.encode(ctr, rec.Fence)
 	switch c.finish(ctx, rec, data, outcome) {
 	case errLost:
-		return nil, c.unknown("lost its lease to another call while running")
+		return nil, c.unsettled(lost)
 	case errUnrecorded:
 		return withStatus(ctr, c.key, StatusUnrecorded), nil
 	}
 	return withStatus(ctr, c.key, StatusExecuted), nil
+}
+
+// ready is the last look before the tool runs. It returns an error if the
+// caller is gone, and, if asked to renew the lease, if the key is no longer held.
+func (c *call) ready(ctx context.Context, rec Record, renew bool, stopRenewing func()) error {
+	if ctx.Err() != nil {
+		stopRenewing()
+		if rec.TakenOver {
+			c.persist(ctx, func(ctx context.Context) error { return c.store.Extend(ctx, c.storeKey, rec.Token, 0) })
+			return c.inProgress("the caller gave up before it was clear what an earlier call with this key did")
+		}
+		c.release(ctx, rec)
+		return c.notStarted("the caller gave up before the call ran")
+	}
+	if !renew {
+		return nil
+	}
+	err := c.persist(ctx, func(ctx context.Context) error {
+		return c.store.Extend(ctx, c.storeKey, rec.Token, c.opts.Lease)
+	})
+	if err == nil {
+		return nil
+	}
+	stopRenewing()
+	if errors.Is(err, ErrNotHolder) && c.runsOnce() {
+		// The call that took the key recorded that nobody knows what this
+		// one did. It did nothing.
+		c.putRight(ctx, rec, nil)
+	}
+	return c.inProgress("lost the key before the call ran: " + err.Error())
 }
 
 // encode returns what to store for a result, and the event that reports it.
@@ -667,14 +746,6 @@ func (c *call) settleVanished(ctx context.Context, rec Record, info CallInfo, st
 	switch {
 	case err == nil && v.Finding == DidNotHappen:
 		c.event("checked-did-not-happen")
-		// Checking may have outlasted the lease. Run the tool only if the
-		// key is still held.
-		err := c.persist(ctx, func(ctx context.Context) error {
-			return c.store.Extend(ctx, c.storeKey, rec.Token, c.opts.Lease)
-		})
-		if err != nil {
-			return nil, c.inProgress("lost the key while checking on an earlier call: " + err.Error()), true
-		}
 		return nil, nil, false
 	case err == nil && v.Finding == Happened:
 		stopRenewing()
@@ -723,10 +794,23 @@ func errString(err error, r *mcp.CallToolResult) string {
 }
 
 // release forgets the key and reports the event, with the errors of finish.
-func (c *call) release(ctx context.Context, token string) error {
-	return c.settle("released", c.persist(ctx, func(ctx context.Context) error {
-		return c.store.Release(ctx, c.storeKey, token)
-	}))
+func (c *call) release(ctx context.Context, rec Record) error {
+	failed := false
+	err := c.persist(ctx, func(ctx context.Context) error {
+		err := c.store.Release(ctx, c.storeKey, rec.Token)
+		if failed && errors.Is(err, ErrNotHolder) {
+			// Maybe the first try worked, and only the answer was lost.
+			if r, lErr := c.store.Lookup(ctx, c.storeKey); lErr == nil && r.State == Free {
+				return nil
+			}
+		}
+		failed = err != nil
+		return err
+	})
+	if errors.Is(err, ErrNotHolder) && c.runsOnce() {
+		err = c.putRight(ctx, rec, nil)
+	}
+	return c.settle("released", err)
 }
 
 var (
@@ -734,11 +818,11 @@ var (
 	errUnrecorded = errors.New("unrecorded")
 )
 
-// interrupted records that this call may or may not have acted. With a Check,
-// it ends the lease instead, so that the next retry takes the key over and
-// checks.
+// interrupted records that this call may or may not have acted. If a retry can
+// check or run it again, it ends the lease instead, so that the next one takes
+// the key over.
 func (c *call) interrupted(ctx context.Context, rec Record) error {
-	if c.effect == OneShot && c.opts.Check != nil {
+	if !c.runsOnce() {
 		return c.settle("unknown", c.persist(ctx, func(ctx context.Context) error {
 			return c.store.Extend(ctx, c.storeKey, rec.Token, 0)
 		}))
@@ -771,13 +855,25 @@ func (c *call) persist(ctx context.Context, write func(context.Context) error) e
 func (c *call) finish(ctx context.Context, rec Record, data []byte, outcome string) error {
 	err := c.complete(ctx, rec.Token, data)
 	if errors.Is(err, ErrNotHolder) && c.runsOnce() && !isUnknown(data) {
-		// This call stalled, and a retry took its key and recorded that its
-		// outcome is unknown. Now it is known.
-		err = c.persist(ctx, func(ctx context.Context) error {
-			return c.store.Resolve(ctx, c.storeKey, unknownOutcome(rec.Fence), data, c.opts.TTL)
-		})
+		err = c.putRight(ctx, rec, data)
 	}
 	return c.settle(outcome, err)
+}
+
+// putRight makes data the outcome of a call that stalled, if the retry that took
+// its key recorded that its outcome is unknown. Now it is known. Nil data
+// means that the call did nothing.
+func (c *call) putRight(ctx context.Context, rec Record, data []byte) error {
+	return c.persist(ctx, func(ctx context.Context) error {
+		now, err := c.store.Lookup(ctx, c.storeKey)
+		switch {
+		case err != nil:
+			return err
+		case now.State != Done || !bytes.Equal(now.Result, unknownOutcome(rec.Fence)):
+			return ErrNotHolder
+		}
+		return c.store.Resolve(ctx, c.storeKey, now, data)
+	})
 }
 
 func (c *call) settle(outcome string, err error) error {

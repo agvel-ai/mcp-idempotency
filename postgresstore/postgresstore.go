@@ -183,11 +183,7 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint string, 
 	case r.State == idempotency.Free:
 	case r.State == idempotency.Lapsed && r.Fingerprint == fingerprint:
 		rec.TakenOver, rec.Vanished = true, r.Fence
-	case r.State == idempotency.Lapsed:
-		// Only a retry of the same call may take a lapsed key over.
-		r.State = idempotency.InFlight
-		fallthrough
-	default:
+	default: // Lapsed: only a retry of the same call may take the key over
 		return r.Record, nil
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key = $1`, []byte(key)); err != nil {
@@ -215,10 +211,45 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 		}
 		return s.sweep(ctx, tx)
 	})
+	if err != nil && rec.State == idempotency.Acquired {
+		// The claim may be committed, and only the answer lost.
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+		defer cancel()
+		held := false
+		sErr := s.settled(sctx, key, func(_ *sql.Tx, r row) error {
+			held = r.token == rec.Token
+			return nil
+		})
+		switch {
+		case sErr != nil:
+			err = fmt.Errorf("%w; finding out if the key is held: %w", err, sErr)
+		case held:
+			return rec, nil
+		}
+	}
 	if err != nil {
 		return idempotency.Record{}, wrap("acquire", err)
 	}
 	return rec, nil
+}
+
+// settleTimeout bounds how long Acquire takes to find out what became of a
+// commit without an answer.
+const settleTimeout = 5 * time.Second
+
+// settled calls fn with the key's row once no transaction holds the key: a
+// session whose connection was lost may still be busy committing.
+func (s *Store) settled(ctx context.Context, key string, fn func(*sql.Tx, row) error) error {
+	return s.within(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, s.lockID(key)); err != nil {
+			return err
+		}
+		r, err := s.peek(ctx, tx, key, ` FOR UPDATE`)
+		if err != nil {
+			return err
+		}
+		return fn(tx, r)
+	})
 }
 
 func (s *Store) within(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -263,15 +294,9 @@ func (s *Store) Begin(ctx context.Context, key, fingerprint string, lease, keep 
 		return s.sweep(ctx, tx)
 	}
 	c.Settle = func(ctx context.Context, result []byte) (committed bool, err error) {
-		err = s.within(ctx, func(tx *sql.Tx) error {
-			// The session may still be busy committing. It is over once its
-			// lock is free.
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, s.lockID(key)); err != nil {
-				return err
-			}
-			r, err := s.peek(ctx, tx, key, ` FOR UPDATE`)
-			if err != nil || r.token != rec.Token {
-				return err
+		err = s.settled(ctx, key, func(tx *sql.Tx, r row) error {
+			if r.token != rec.Token {
+				return nil
 			}
 			committed = true
 			if r.State == idempotency.Done {
@@ -348,11 +373,16 @@ func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, err
 }
 
 // Resolve implements [idempotency.Store].
-func (s *Store) Resolve(ctx context.Context, key string, old, result []byte, ttl time.Duration) error {
-	const where = ` WHERE key = $1 AND done AND result = $2 AND forget_at > clock_timestamp()`
-	if result == nil {
-		return wrap("resolve", one(s.db.ExecContext(ctx, `DELETE FROM `+s.table+where, []byte(key), old)))
+func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record, result []byte) error {
+	if old.State != idempotency.Done && old.State != idempotency.Lapsed {
+		return idempotency.ErrNotHolder
 	}
-	return wrap("resolve", one(s.db.ExecContext(ctx, `UPDATE `+s.table+` SET result = $3, until = `+after("$4")+`, forget_at = `+after("$4")+where,
-		[]byte(key), old, result, micros(ttl))))
+	const where = ` WHERE key = $1 AND fence = $2 AND done = $3 AND (done OR until <= clock_timestamp())
+		AND result IS NOT DISTINCT FROM $4 AND forget_at > clock_timestamp()`
+	args := []any{[]byte(key), int64(old.Fence), old.State == idempotency.Done, old.Result}
+	if result == nil {
+		return wrap("resolve", one(s.db.ExecContext(ctx, `DELETE FROM `+s.table+where, args...)))
+	}
+	return wrap("resolve", one(s.db.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $5, until = forget_at`+where,
+		append(args, result)...)))
 }

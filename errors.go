@@ -9,13 +9,14 @@ import (
 // JSON-RPC error codes the server middleware returns. They sit in the
 // implementation-defined server range (-32000 to -32099) of JSON-RPC 2.0.
 const (
-	// CodeNotStarted means this call left nothing behind: the idempotency
-	// store was unavailable or full, so the call was not run, or it was
+	// CodeNotStarted means this call did nothing: the idempotency store was
+	// unavailable or full, so the call was not run, or it was
 	// [Transactional] and was rolled back. It may be retried with the same
 	// key. The error data holds {"retryAfterMs": n}.
 	CodeNotStarted = -32060
 	// CodeInProgress means the call with this key is not settled yet: it is
-	// still running, or the server is still finding out what became of it.
+	// still running, or it was interrupted and the next retry checks on it
+	// or runs it again.
 	// The error data holds {"retryAfterMs": n}. Retrying with the same key
 	// is always safe, and is how to learn the outcome.
 	CodeInProgress = -32061

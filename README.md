@@ -34,23 +34,48 @@ client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{}))
 go get github.com/ashwingopalsamy/mcp-idempotency
 ```
 
-## What it guarantees, and what it does not
+## What it guarantees, by what your tool does
 
-- **At most one run per key**, per scope, while the key's record lives (`TTL`,
-  24 hours by default), provided every server replica shares one store that is
-  linearizable per key. A retry after the TTL runs again.
-- **No false answers.** A caller is told "executed" or "replayed" only when the
-  call ran to the end. When a call may have acted and its result is lost (a
-  crash, a lapsed lease, a cancelled handler, a failed store write), the
-  caller gets outcome unknown, with the key to reconcile with.
-- **Not exactly-once effects.** The handler's effect and the store's record are
-  two writes. The effect happens exactly once only when the handler commits
-  both together, or passes the key (`KeyFromContext`) or fence
-  (`CallInfo.Fence`) to a backend that deduplicates.
-- **The store decides what survives a restart.** `MemoryStore` forgets every key.
-  `sqlitestore` keeps them in a SQLite file, for servers on one machine.
-  Replicas on several machines need a `Store` on a shared database;
-  `storetest` checks one.
+A server can die after a tool acts and before anyone hears about it. What can be
+promised then depends on the tool, so you say what each tool is:
+
+| your tool | `Effect` | if the server dies mid-call |
+|---|---|---|
+| writes to the same database as the keys | `Transactional` | the write happens exactly once: it commits together with the key |
+| passes the key to a provider that acts once per key | `Repeatable` | the retry runs it again, and the provider acts once |
+| calls something that cannot deduplicate, but can be asked | `OneShot` with a `Check` | the retry asks the provider, then replays or runs |
+| anything else | `OneShot`, the default | never run again; the caller is told that the outcome is unknown |
+
+For all of them:
+
+- **One run per key.** Duplicates that arrive meanwhile wait for the first and get
+  its result. Later ones get the stored result.
+- **No false answers.** "Executed" and "replayed" mean that the call ran to the
+  end. "Not started" means that this call left nothing behind.
+- **An old key is refused, not run again.** Keys made with `NewKey` say when they
+  were made. Once the record may be gone (`TTL`, 24 hours by default), a retry is
+  refused. A key you make up yourself carries no time and would run again:
+  `RequireTimedKeys` refuses those.
+- **A stalled server cannot overwrite its successor**, because each holder of a key
+  gets a higher fence.
+
+It needs one store that all servers share:
+
+| store | for |
+|---|---|
+| `postgresstore` | servers on several machines; tested on PostgreSQL 14 and 18 |
+| `sqlitestore` | servers on one machine |
+| `NewMemoryStore` | one process; it forgets every key when it stops, and has no transactions |
+
+What it cannot do:
+
+- Lose the store, and the keys are lost. That includes a PostgreSQL failover to a
+  replica that had not received the last commits.
+- A `Check` that answers "it did not happen" while the first request is still on
+  its way to the provider lets the tool act twice. Answer `Unsure` until that can
+  no longer be.
+- The agent has to send the same key again. If it restarts, `StepKey` gives the
+  same key for the same step of a run.
 
 ## Measured
 
@@ -76,10 +101,22 @@ charged 4,200 duplicates in 1,800 orders and no retry reported 600 completed
 charges as failed; keys with `Dedupe` charged no duplicates and reported those
 calls as outcome unknown.
 
-In 1,000 calls with a simulated crash after the effect in one attempt in ten,
-retries repeated 120 effects with `MemoryStore`. With `sqlitestore` they
-repeated none, and 102 calls were reported as outcome unknown. A test also kills
-a real server process mid-call and checks the same on the file it leaves.
+**Servers killed for real.** A test kills an MCP server with `SIGKILL` at four
+points of a call, over HTTP, and a second server gets the retry. Without this
+library the tool acts twice. With it:
+
+| tool | killed before the call or after its record | killed just before it acts | killed just after it acts |
+|---|---|---|---|
+| `Transactional` | 1 effect, success | 1 effect, success | 1 effect, success |
+| `Repeatable`, provider takes the key | 1 effect, success | 1 effect, success | 1 effect, success |
+| `OneShot` with a `Check` | 1 effect, success | 1 effect, success | 1 effect, success |
+| `OneShot` | 1 effect, success | 0 effects, outcome unknown | 1 effect, outcome unknown |
+
+@@RANDOM@@
+
+**Every order of steps.** Another test runs two or three attempts at one call in
+every order their steps can take, with crashes, stalls and lost commits in
+between: @@ORDERS@@ orders, none with a second effect or a false answer.
 
 The comparison with six other MCP retry and dedupe tools runs **models** of
 them: small Go versions of each policy, written from its source. Their own code
@@ -88,46 +125,65 @@ or honest in every scenario. One rival
 ([tripl3tr3s/mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency))
 comes close with four non-default settings and a durable store.
 
-Overhead of retry and dedupe on a write over the in-memory transport: about
-13 µs and 107 allocations per call with `MemoryStore`. `sqlitestore` adds about
-8 ms, two synced writes, on an Apple M4 Pro.
+@@OVERHEAD@@
 
 ## Usage
 
 Server:
 
 ```go
-store, err := sqlitestore.Open("keys.db") // or idempotency.NewMemoryStore()
+db, err := sql.Open("pgx", url) // any database/sql driver for PostgreSQL
+store, err := postgresstore.New(db, postgresstore.Options{}) // run postgresstore.Schema once first
+// or sqlitestore.Open("keys.db"), or idempotency.NewMemoryStore()
 
 srv := mcp.NewServer(impl, nil)
-mcp.AddTool(srv, &mcp.Tool{Name: "refund"}, refund)
+mcp.AddTool(srv, &mcp.Tool{Name: "transfer"}, transfer)
+mcp.AddTool(srv, &mcp.Tool{Name: "charge"}, charge)
+mcp.AddTool(srv, &mcp.Tool{Name: "send_mail"}, sendMail)
+
+// Required: the namespace of a key, so tenants cannot collide or read each
+// other's results. idempotency.SingleTenant shares one on purpose.
+scope := func(ctx context.Context, req *mcp.CallToolRequest) string { return tenantOf(req) }
 
 srv.AddReceivingMiddleware(idempotency.Dedupe(store, idempotency.DedupeOptions{
-	// Required: the namespace of a key, so tenants cannot collide or read
-	// each other's results. idempotency.SingleTenant shares one on purpose.
-	Scope: func(ctx context.Context, req *mcp.CallToolRequest) string {
-		return tenantOf(req)
+	Scope: scope,
+	Effects: map[string]idempotency.Effect{
+		"transfer": idempotency.Transactional,
+		"charge":   idempotency.Repeatable,
+		// send_mail is OneShot, the default
 	},
 }))
+srv.AddTool(idempotency.StatusTool(store, scope)) // optional: look up a call by its key
 ```
 
-`Dedupe` advertises itself: it adds `experimental.idempotency` to the server's
-capabilities and marks each covered tool in `tools/list`. Inside a handler:
+Inside a handler:
 
 ```go
-func refund(ctx context.Context, req *mcp.CallToolRequest, in RefundIn) (*mcp.CallToolResult, RefundOut, error) {
+func transfer(ctx context.Context, req *mcp.CallToolRequest, in TransferIn) (*mcp.CallToolResult, TransferOut, error) {
+	tx := idempotency.TxFromContext(ctx) // commits with the key; do not end it yourself
+	_, err := tx.ExecContext(ctx, `INSERT INTO transfers ...`)
+	...
+}
+
+func charge(ctx context.Context, req *mcp.CallToolRequest, in ChargeIn) (*mcp.CallToolResult, ChargeOut, error) {
 	info, _ := idempotency.InfoFromContext(ctx)
-	// info.Key: pass to a provider that takes idempotency keys.
-	// info.TakenOver: an earlier attempt with this key vanished mid-call
-	//   (only with TakeoverRerun); check downstream state before acting.
-	// info.Fence: grows with every acquisition; a backend that refuses
+	// info.Key: send it as the provider's idempotency key.
+	// info.TakenOver: an earlier attempt with this key vanished mid-call.
+	// info.Fence: grows with every holder of the key; a backend that refuses
 	//   lower fences stops a stalled holder from writing late.
 	...
 }
 ```
 
-A handler whose key is taken over by another call is cancelled with
+A `Transactional` tool has half of `Lease` to finish (15 seconds by default),
+because its transaction is open for that long. If it returns an error result, its
+writes are rolled back and the result is kept.
+
+A `Repeatable` handler whose key is taken over by another call is cancelled with
 `ErrLeaseLost` as the context's cause.
+
+`Dedupe` advertises itself: it adds `experimental.idempotency` to the server's
+capabilities and marks each covered tool in `tools/list`.
 
 An error result is kept and replayed like any other. The SDK also turns an error
 from a handler added with `mcp.AddTool` into an error result, unless it is a bare
@@ -148,7 +204,8 @@ client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{
 cs, _ := client.Connect(ctx, transport, nil)
 cs.ListTools(ctx, nil) // Retry learns annotations and dedupe marks here
 
-// Optional: a key that survives a restart of the agent run.
+// Optional: a key that survives a restart of the agent run. Make runID once
+// with idempotency.NewKey and save it with the run.
 ctx = idempotency.WithKey(ctx, idempotency.StepKey(runID, "refund-1"))
 res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "refund", Arguments: args})
 
@@ -157,6 +214,16 @@ if unknown, ok := errors.AsType[*idempotency.OutcomeUnknownError](err); ok {
 	// with WithKey(ctx, unknown.Key). Never call again with a new key.
 }
 ```
+
+### When an outcome is unknown
+
+- **Let the server find out.** `DedupeOptions.Check` runs when a retry arrives. It
+  asks the provider and answers `Happened`, `DidNotHappen` or `Unsure`. Until it is
+  sure, the client is told to ask again.
+- **Let the caller look.** `StatusTool` adds a read-only tool, `idempotency_status`,
+  that returns what became of a call from its key alone, with the SHA-256 digest of
+  the result.
+- **Settle it by hand.** `ResolveOutcome` records what an operator found out.
 
 `example_test.go` is a complete program.
 
@@ -169,9 +236,9 @@ the client has not seen in `tools/list` is treated as a non-idempotent write.
 |---|---|---|---|---|
 | no response (dropped, lost, timed out, HTTP 5xx, reset) | retry | retry, same key | retry, same key | stop: outcome unknown |
 | server could not start the call (`-32060`) | retry | retry | retry | retry |
-| key still in progress (`-32061`) | n/a | wait, retry | wait, retry | wait, retry |
+| not settled yet (`-32061`) | n/a | wait, retry | wait, retry | wait, retry |
 | error result with `_meta.retryable: true` | retry | retry | retry | retry |
-| server says the call was interrupted (`-32063`) | n/a | stop: outcome unknown | stop: outcome unknown | stop: outcome unknown |
+| server says the call was interrupted (`-32063`) or the key is too old (`-32064`) | n/a | stop: outcome unknown | stop: outcome unknown | stop: outcome unknown |
 | connection closed | return it | return it | stop: outcome unknown | stop: outcome unknown |
 | other JSON-RPC error | return it | return it | return it | return it |
 
@@ -184,8 +251,8 @@ the client set `Dedupe: idempotency.DedupeAssumed`. Nothing a tool returns can
 grant that trust. Waits use capped exponential backoff with full jitter and
 honour the server's `retryAfterMs` hint.
 
-Keys are random per call unless the caller sets one. `StepKey(run, step)` gives
-a stable key for one step of a run, so a restarted agent sends the same key for
+Keys are made with `NewKey` for each call unless the caller sets one.
+`StepKey(run, step)` gives a stable key for one step of a run, so a restarted agent sends the same key for
 the same step, and two intended identical calls in different steps stay two
 calls. Keys are not derived from arguments, which would merge such calls.
 
@@ -197,16 +264,20 @@ calls. Keys are not derived from arguments, which would merge such calls.
 | duplicate while the first runs | waits up to `InFlightWait` for its result, then `-32061` |
 | duplicate after it finished | the stored result, with `_meta.idempotency-status: replayed` |
 | same key, other tool or arguments | `-32062` conflict |
-| holder's lease lapsed (process died) | `-32063` outcome unknown by default; `TakeoverRerun` runs it again |
-| handler returned a JSON-RPC error, was cancelled or panicked after it may have acted | `-32063` outcome unknown, kept for replay |
+| holder's lease lapsed (process died) | `OneShot`: `-32063` outcome unknown, or what `Check` finds; `Repeatable`: runs it again |
+| handler returned a JSON-RPC error, was cancelled or panicked after it may have acted | `-32063` outcome unknown, kept for replay; with a `Check`, `-32061`, and the next retry checks |
+| the same in a `Transactional` tool | rolled back; `-32060`, safe to retry |
+| the database did not confirm a commit | `-32061`; the retry finds out |
+| no record, and the key is older than `TTL` | `-32064`, not run |
 | handler returned `_meta.retryable: true` | the key is released; a retry runs again |
 | call refused before it ran (unknown tool) | the error; the key is released |
 | store failed before running | `-32060` not started, safe to retry |
 | store failed after running | the result, with status `unrecorded` |
 | result too large, or not a tool result (a task handle) | returned once; a retry gets `-32065` |
 
-`MemoryStore` bounds itself with `MaxEntries` (new keys get `ErrStoreFull`
-past it) and sweeps lapsed leases after `LapsedRetention`.
+Every store forgets a key `TTL` after its call ended, or after its holder
+vanished. `MemoryStore` also bounds itself with `MaxEntries`: past it, new keys get
+`ErrStoreFull`.
 
 Processes that share a `sqlitestore` file take turns to write. With two stores
 open on one file and 8 callers writing nonstop, the slowest call took 3 seconds.
@@ -222,10 +293,11 @@ gives up is answered as not started.
 | result status | `_meta["idempotency-status"]`: `executed`, `replayed` or `unrecorded` |
 | server capability | `capabilities.experimental.idempotency`: `{metaKey, ttlSeconds}` |
 | tool mark | `tools/list` tool `_meta.idempotency.dedupe: true` |
-| `-32060` | not started; `data.retryAfterMs` |
-| `-32061` | in progress |
+| `-32060` | this call left nothing behind; `data.retryAfterMs` |
+| `-32061` | not settled yet; ask again with the same key; `data.retryAfterMs` |
 | `-32062` | key conflict |
 | `-32063` | outcome unknown |
+| `-32064` | the key is older than the server remembers; not run |
 | `-32065` | ran, result not kept |
 
 Any client or server in another language can follow this contract.
@@ -240,15 +312,41 @@ func TestMyStore(t *testing.T) {
 }
 ```
 
+`storetest.RunTx` checks a `TxStore`, which is what `Transactional` tools need.
+
 Each key's operations must be linearizable, and a holder keeps its key past
 its lease until another call takes it over. Keys hold bytes a client chose, a
 zero byte included. A write that returns an error should not have taken effect:
 `Dedupe` tries again, and would be told that another call took the key.
 
+## Compared with the closest projects
+
+Both were read, not run: [AmirK-S/mcp-once](https://github.com/AmirK-S/mcp-once)
+(C#, commit 9438c2e) and
+[ogdevhq/mcp-retry-safe](https://github.com/ogdevhq/mcp-retry-safe) (TypeScript,
+commit cd77972). Most of the ideas in the first rows were theirs before they were here.
+
+| | mcp-idempotency | mcp-once | mcp-retry-safe |
+|---|---|---|---|
+| replays the result after a lost response; refuses a key reused with other arguments | yes | yes | yes |
+| exactly once for tools that write to the store's database | PostgreSQL, SQLite | PostgreSQL | no |
+| what a retry does after a crash is chosen per tool | yes | yes | no, it runs again |
+| outcome looked up from the key alone, with a digest | yes | no | yes |
+| an operator can settle an unknown outcome | yes | yes | no |
+| the server asks the provider about an unknown outcome | yes | no | no |
+| a retry after the record is gone | refused, with a timed key | records are never deleted | runs again |
+| one key covers a call that stops to ask for input | yes | not mentioned | no |
+| stores | PostgreSQL, SQLite, memory | PostgreSQL | PostgreSQL, Redis, DynamoDB, memory |
+| language | Go | C# | TypeScript |
+
+mcp-retry-safe has Redis and DynamoDB, which this library does not. The
+[shared contract test](https://github.com/zambodotdev/lost-response-test-contract)
+is followed here in shape, with a restart in place of its 24-hour wait; no run is
+recorded there.
+
 ## Related work
 
-Tools read for the comparison, at pinned commits (see docs/EVALUATION.md):
-[ogdevhq/mcp-retry-safe](https://github.com/ogdevhq/mcp-retry-safe) (TypeScript client and server, durable stores),
+Other tools read for the comparison, at pinned commits (see docs/EVALUATION.md):
 [tripl3tr3s/mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency) (TypeScript server store),
 [krish-shahh/mcp-idempotent](https://github.com/krish-shahh/mcp-idempotent) (TypeScript proxy, derived keys),
 [oscarbol09/mcp-redoubt](https://github.com/oscarbol09/mcp-redoubt) (Go proxy, on-disk store),
@@ -260,7 +358,7 @@ the canonical JSON for fingerprints is [RFC 8785](https://www.rfc-editor.org/rfc
 
 ## Status
 
-Experimental. Tested with `go test -race ./...` on Go 1.26 and 1.27 and go-sdk
-v1.9.1. The SQLite driver, `modernc.org/sqlite`, needs no cgo and is compiled in
-only if you import `sqlitestore`.
+Experimental. Tested with `go test -race ./...` on Go 1.26 and 1.27, PostgreSQL 14
+and 18, and go-sdk v1.9.1. The SQLite driver, `modernc.org/sqlite`, needs no cgo and
+is compiled in only if you import `sqlitestore`. `postgresstore` brings no driver.
 No licence has been chosen yet.

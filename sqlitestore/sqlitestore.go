@@ -13,6 +13,7 @@
 package sqlitestore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -344,11 +345,8 @@ func lookup(ctx context.Context, q querier, key []byte, fingerprint string, now 
 		return idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint}, nil
 	case rec.State == idempotency.Lapsed && rec.Fingerprint == fingerprint:
 		return idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, TakenOver: true, Vanished: rec.Fence}, nil
-	case rec.State == idempotency.Lapsed:
-		// Only a retry of the same call may take a lapsed key over.
-		rec.State = idempotency.InFlight
 	}
-	return rec, nil
+	return rec, nil // Lapsed: only a retry of the same call may take the key over
 }
 
 // write runs fn in a transaction that holds the write lock. Waiting for the
@@ -396,15 +394,20 @@ func (s *Store) Release(ctx context.Context, key, token string) error {
 }
 
 // Resolve implements [idempotency.Store].
-func (s *Store) Resolve(ctx context.Context, key string, old, result []byte, ttl time.Duration) error {
+func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record, result []byte) error {
 	return s.asHolder(ctx, "resolve", func(tx *sql.Tx, now time.Time) error {
-		const where = ` WHERE key = ? AND done = 1 AND result = ? AND forget_at > ?`
-		if result == nil {
-			return one(tx.ExecContext(ctx, `DELETE FROM idempotency_keys`+where, []byte(key), old, now.UnixMicro()))
+		rec, err := peek(ctx, tx, []byte(key), now)
+		switch {
+		case err != nil:
+			return err
+		case rec.State != old.State || rec.Fence != old.Fence || !bytes.Equal(rec.Result, old.Result),
+			rec.State != idempotency.Done && rec.State != idempotency.Lapsed:
+			return idempotency.ErrNotHolder
+		case result == nil:
+			return one(tx.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE fence = ?`, int64(rec.Fence)))
 		}
-		end := now.Add(ttl).UnixMicro()
-		return one(tx.ExecContext(ctx, `UPDATE idempotency_keys SET result = ?, until = ?, forget_at = ?`+where,
-			result, end, end, []byte(key), old, now.UnixMicro()))
+		return one(tx.ExecContext(ctx, `UPDATE idempotency_keys SET done = 1, result = ?, until = forget_at WHERE fence = ?`,
+			result, int64(rec.Fence)))
 	})
 }
 

@@ -398,6 +398,9 @@ func TestRandomKills(t *testing.T) {
 						t.Errorf("%s: told %+v, but it acted %d times", order, res, n)
 					case errors.Is(err, idempotency.ErrOutcomeUnknown):
 						o.unknown++
+						if u, _ := errors.AsType[*idempotency.OutcomeUnknownError](err); tool != "mail" && u.Reason != "attempts exhausted" {
+							t.Errorf("%s: %v, though a retry could find out", order, err)
+						}
 					default:
 						o.lost++
 						if n != 0 {
@@ -417,6 +420,9 @@ func TestRandomKills(t *testing.T) {
 		killer.Wait()
 		for _, tool := range tools {
 			t.Logf("%-8s %+v", tool, *got[tool])
+			if tool != "mail" && got[tool].ok < perTool*9/10 {
+				t.Errorf("only %d of %d calls to %s succeeded", got[tool].ok, perTool, tool)
+			}
 		}
 		t.Logf("%d servers killed", kills)
 		if kills < 5 {

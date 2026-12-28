@@ -18,8 +18,9 @@ import (
 )
 
 // This file runs two or three attempts at one call through Dedupe in every order
-// that their steps can take, with crashes, stalls and a lost commit at every
-// point, and then a last retry. A step is one call to the store or one act of the tool.
+// that their steps can take, and then a last retry. In between, processes die,
+// leases pass, tools fail or refuse, callers give up and answers to commits get
+// lost. A step is one call to the store or one act of the tool.
 
 const (
 	exploreLease = 30 * time.Second
@@ -39,7 +40,10 @@ type exploration struct {
 	mu      sync.Mutex
 	pending []*pendingStep
 	dead    map[string]bool
-	alone   bool // no more forks: every step goes on at once
+	inTool  map[string]bool               // attempts whose tool has begun and not returned
+	gone    map[string]context.CancelFunc // callers that have not given up
+	calm    bool                          // nothing went wrong
+	alone   bool                          // no more forks: every step goes on at once
 
 	store *fakeTxStore
 	acts  map[string]int // attempt -> times it acted, outside a transaction
@@ -51,29 +55,40 @@ type exploration struct {
 
 type pendingStep struct {
 	attempt, name string
-	resume        chan bool // false: the attempt's process has died
+	resume        chan verb
 }
+
+// verb says how a step goes on.
+type verb int
+
+const (
+	goOn   verb = iota
+	die         // the attempt's process has died
+	fail        // the tool fails, though it acted
+	refuse      // the tool says that it did nothing
+)
 
 var errProcessDead = errors.New("process is dead")
 
 // step waits until the explorer lets this attempt go on.
-func (x *exploration) step(attempt, name string) error {
+func (x *exploration) step(attempt, name string) (verb, error) {
 	x.mu.Lock()
 	if x.dead[attempt] {
 		x.mu.Unlock()
-		return errProcessDead
+		return die, errProcessDead
 	}
 	if x.alone {
 		x.mu.Unlock()
-		return nil
+		return goOn, nil
 	}
-	p := &pendingStep{attempt: attempt, name: name, resume: make(chan bool)}
+	p := &pendingStep{attempt: attempt, name: name, resume: make(chan verb)}
 	x.pending = append(x.pending, p)
 	x.mu.Unlock()
-	if !<-p.resume {
-		return errProcessDead
+	v := <-p.resume
+	if v == die {
+		return die, errProcessDead
 	}
-	return nil
+	return v, nil
 }
 
 func (x *exploration) choose(n int) int {
@@ -93,46 +108,53 @@ type steppedStore struct {
 }
 
 func (s steppedStore) Acquire(ctx context.Context, key, fp string, lease, keep time.Duration) (Record, error) {
-	if err := s.x.step(s.attempt, "acquire"); err != nil {
+	if _, err := s.x.step(s.attempt, "acquire"); err != nil {
 		return Record{}, err
 	}
-	return s.x.store.Acquire(ctx, key, fp, lease, keep)
+	rec, err := s.x.store.Acquire(ctx, key, fp, lease, keep)
+	if err == nil && rec.State == Acquired {
+		_, err = s.x.step(s.attempt, "acquired") // the server may stall right after
+	}
+	return rec, err
 }
 
 func (s steppedStore) Extend(ctx context.Context, key, token string, lease time.Duration) error {
-	if err := s.x.step(s.attempt, "extend"); err != nil {
+	if _, err := s.x.step(s.attempt, "extend"); err != nil {
 		return err
 	}
 	return s.x.store.Extend(ctx, key, token, lease)
 }
 
 func (s steppedStore) Complete(ctx context.Context, key, token string, res []byte, ttl time.Duration) error {
-	if err := s.x.step(s.attempt, "complete"); err != nil {
+	if _, err := s.x.step(s.attempt, "complete"); err != nil {
 		return err
 	}
 	return s.x.store.Complete(ctx, key, token, res, ttl)
 }
 
 func (s steppedStore) Release(ctx context.Context, key, token string) error {
-	if err := s.x.step(s.attempt, "release"); err != nil {
+	if _, err := s.x.step(s.attempt, "release"); err != nil {
 		return err
 	}
 	return s.x.store.Release(ctx, key, token)
 }
 
 func (s steppedStore) Lookup(ctx context.Context, key string) (Record, error) {
+	if _, err := s.x.step(s.attempt, "lookup"); err != nil {
+		return Record{}, err
+	}
 	return s.x.store.Lookup(ctx, key)
 }
 
-func (s steppedStore) Resolve(ctx context.Context, key string, old, res []byte, ttl time.Duration) error {
-	if err := s.x.step(s.attempt, "resolve"); err != nil {
+func (s steppedStore) Resolve(ctx context.Context, key string, old Record, res []byte) error {
+	if _, err := s.x.step(s.attempt, "resolve"); err != nil {
 		return err
 	}
-	return s.x.store.Resolve(ctx, key, old, res, ttl)
+	return s.x.store.Resolve(ctx, key, old, res)
 }
 
 func (s steppedStore) Begin(ctx context.Context, key, fp string, lease, keep time.Duration) (Record, Tx, error) {
-	if err := s.x.step(s.attempt, "begin"); err != nil {
+	if _, err := s.x.step(s.attempt, "begin"); err != nil {
 		return Record{}, nil, err
 	}
 	rec, tx, err := s.x.store.Begin(ctx, key, fp, lease, keep)
@@ -148,7 +170,7 @@ type steppedTx struct {
 }
 
 func (tx steppedTx) Commit(ctx context.Context, res []byte) error {
-	if err := tx.s.x.step(tx.s.attempt, "commit"); err != nil {
+	if _, err := tx.s.x.step(tx.s.attempt, "commit"); err != nil {
 		tx.Tx.Rollback() // the database notices that the connection is gone
 		return err
 	}
@@ -157,25 +179,33 @@ func (tx steppedTx) Commit(ctx context.Context, res []byte) error {
 
 // attempt sends the call once and notes what the caller is told.
 func (x *exploration) attempt(ctx context.Context, name string) {
+	set := func(m map[string]bool, v bool) { x.mu.Lock(); m[name] = v; x.mu.Unlock() }
 	tool := func(ctx context.Context, _ string, req mcp.Request) (mcp.Result, error) {
-		if err := x.step(name, "act"); err != nil {
+		set(x.inTool, true)
+		defer set(x.inTool, false)
+		switch v, err := x.step(name, "act"); {
+		case err != nil:
 			return nil, err
-		}
-		x.mu.Lock()
-		switch {
-		case x.effect == Transactional:
-			x.store.write(storeKey("single-tenant", exploreKey))
-		case x.effect == Repeatable && x.keyed: // the provider acts once per key
+		case v == refuse:
+			return &mcp.CallToolResult{IsError: true, Meta: mcp.Meta{"retryable": true}}, nil
 		case ctx.Err() != nil: // told to stop in time
-			x.mu.Unlock()
 			return nil, ctx.Err()
-		default:
-			x.acts[name]++
-			x.keyed = true
 		}
-		x.mu.Unlock()
-		if err := x.step(name, "return"); err != nil {
+		if x.effect == Transactional {
+			x.store.write(storeKey("single-tenant", exploreKey), name)
+		} else {
+			x.mu.Lock()
+			if x.effect != Repeatable || !x.keyed { // else the provider acts once per key
+				x.acts[name]++
+				x.keyed = true
+			}
+			x.mu.Unlock()
+		}
+		switch v, err := x.step(name, "return"); {
+		case err != nil:
 			return nil, err
+		case v == fail:
+			return nil, errors.New("provider timed out")
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
 	}
@@ -183,7 +213,7 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 		Effects: map[string]Effect{"charge": x.effect}}
 	if x.check {
 		opts.Check = func(context.Context, *mcp.CallToolRequest, CallInfo) (Verdict, error) {
-			if err := x.step(name, "check"); err != nil {
+			if _, err := x.step(name, "check"); err != nil {
 				return Verdict{}, err
 			}
 			x.mu.Lock()
@@ -191,9 +221,11 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 			if x.keyed {
 				return Verdict{Finding: Happened, Result: &mcp.CallToolResult{}}, nil
 			}
-			// It can only be ruled out once nobody is left who could act.
-			for _, other := range x.attempts {
-				if other != name && !x.dead[other] && x.told[other] == "" {
+			// It can be ruled out only while no tool is running that could
+			// still act. A server that stalls before it runs the tool is for
+			// Dedupe to stop: Check cannot know of it.
+			for other, in := range x.inTool {
+				if in && other != name && !x.dead[other] {
 					return Verdict{}, nil
 				}
 			}
@@ -207,7 +239,7 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 	defer x.mu.Unlock()
 	we, _ := errors.AsType[*jsonrpc.Error](err)
 	switch {
-	case x.dead[name]:
+	case x.dead[name] || errors.Is(err, context.Canceled):
 		x.told[name] = "nothing"
 	case err == nil:
 		x.told[name] = fmt.Sprint(res.(*mcp.CallToolResult).Meta[MetaStatus])
@@ -220,7 +252,7 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 }
 
 // explore runs one order of steps to its end.
-func (x *exploration) explore(maxCrashes, maxLapses int) {
+func (x *exploration) explore(maxFaults, maxLapses int) {
 	x.store = newFakeTxStore()
 	x.store.commitFails = func() (bool, error) {
 		if x.loseCommit {
@@ -229,12 +261,15 @@ func (x *exploration) explore(maxCrashes, maxLapses int) {
 		}
 		return true, nil
 	}
-	x.dead, x.acts, x.told = map[string]bool{}, map[string]int{}, map[string]string{}
-	ctx := context.Background()
+	x.dead, x.inTool, x.gone = map[string]bool{}, map[string]bool{}, map[string]context.CancelFunc{}
+	x.acts, x.told = map[string]int{}, map[string]string{}
 	for _, name := range x.attempts {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		x.gone[name] = cancel
 		go x.attempt(ctx, name)
 	}
-	crashes, lapses, lost := 0, 0, 0
+	faults, lapses := 0, 0
 	for {
 		synctest.Wait()
 		x.mu.Lock()
@@ -253,25 +288,41 @@ func (x *exploration) explore(maxCrashes, maxLapses int) {
 			do   func()
 		}
 		var options []option
-		crashable := map[string]bool{}
-		for _, p := range pending {
-			options = append(options, option{p.attempt + " " + p.name, func() { x.resume(p, true) }})
-			if p.name == "commit" && lost == 0 {
-				options = append(options, option{p.attempt + " commit, answer lost", func() { lost++; x.loseCommit = true; x.resume(p, true) }})
+		fault := func(name string, do func()) {
+			if faults < maxFaults {
+				options = append(options, option{name, func() { faults++; do() }})
 			}
-			if crashes < maxCrashes && !crashable[p.attempt] {
-				crashable[p.attempt] = true
-				options = append(options, option{p.attempt + " dies before " + p.name, func() {
-					crashes++
-					x.mu.Lock()
-					x.dead[p.attempt] = true
-					x.mu.Unlock()
-					for _, q := range pending {
-						if q.attempt == p.attempt {
-							x.resume(q, false)
-						}
+		}
+		seen := map[string]bool{}
+		for _, p := range pending {
+			options = append(options, option{p.attempt + " " + p.name, func() { x.resume(p, goOn) }})
+			switch p.name {
+			case "commit":
+				fault(p.attempt+" commit, answer lost", func() { x.loseCommit = true; x.resume(p, goOn) })
+			case "act":
+				fault(p.attempt+" refuses to act", func() { x.resume(p, refuse) })
+			case "return":
+				fault(p.attempt+" fails after acting", func() { x.resume(p, fail) })
+			}
+			if seen[p.attempt] {
+				continue
+			}
+			seen[p.attempt] = true
+			fault(p.attempt+" dies before "+p.name, func() {
+				x.mu.Lock()
+				x.dead[p.attempt] = true
+				x.mu.Unlock()
+				for _, q := range pending {
+					if q.attempt == p.attempt {
+						x.resume(q, die)
 					}
-				}})
+				}
+			})
+			if giveUp := x.gone[p.attempt]; giveUp != nil {
+				fault(p.attempt+"'s caller gives up before "+p.name, func() {
+					giveUp()
+					x.gone[p.attempt] = nil
+				})
 			}
 		}
 		if len(pending) == 0 || lapses < maxLapses {
@@ -286,19 +337,20 @@ func (x *exploration) explore(maxCrashes, maxLapses int) {
 		x.trace = append(x.trace, o.name)
 		o.do()
 	}
+	x.calm = faults == 0 && lapses == 0
 	// A last retry, long after, with nobody in its way.
 	x.mu.Lock()
 	x.alone = true
 	x.mu.Unlock()
 	time.Sleep(2 * exploreLease)
-	x.attempt(ctx, "last")
+	x.attempt(context.Background(), "last")
 }
 
-func (x *exploration) resume(p *pendingStep, alive bool) {
+func (x *exploration) resume(p *pendingStep, v verb) {
 	x.mu.Lock()
 	x.pending = slices.DeleteFunc(x.pending, func(q *pendingStep) bool { return q == p })
 	x.mu.Unlock()
-	p.resume <- alive
+	p.resume <- v
 }
 
 // broken says what is wrong with how it ended, if anything is.
@@ -310,49 +362,52 @@ func (x *exploration) broken() string {
 	if acts > 1 {
 		return fmt.Sprintf("acted %d times", acts)
 	}
+	mayStayUnknown := x.effect == OneShot && !x.check && !x.calm
 	for name, told := range x.told {
 		switch told {
 		case StatusExecuted, StatusReplayed:
 			if acts != 1 {
 				return name + " was told " + told + ", but nothing happened"
 			}
-		case "not started":
-			if x.acts[name] != 0 {
-				return name + " was told that nothing happened, but it acted"
+		case "not started", StatusReleased:
+			if x.acts[name]+x.store.writes[name] != 0 {
+				return name + " was told that it did nothing, but it acted"
 			}
-		case StatusUnrecorded, "unknown", "in progress", "nothing":
+		case "unknown":
+			if !mayStayUnknown {
+				return name + " was told that the outcome is unknown, but a retry can find it out"
+			}
+		case StatusUnrecorded, "in progress", "nothing":
 		default:
 			return name + " was told " + told
 		}
 	}
-	last := x.told["last"]
-	switch {
-	case last == "in progress" || last == "not started" || last == StatusUnrecorded:
+	switch last := x.told["last"]; last {
+	case StatusExecuted, StatusReplayed, "unknown":
+		return ""
+	default:
 		return "the last retry was told " + last
-	case last == "unknown" && (x.effect != OneShot || x.check):
-		return "the outcome stayed unknown"
 	}
-	return ""
 }
 
-// EXPLORE=full allows more crashes and stalls per order: about half a million
+// EXPLORE=full allows more faults and stalls per order: about half a million
 // orders instead of tens of thousands.
 func TestEveryInterleaving(t *testing.T) {
 	full := os.Getenv("EXPLORE") == "full"
 	for _, tc := range []struct {
-		name            string
-		effect          Effect
-		check           bool
-		attempts        int
-		crashes, lapses int
+		name           string
+		effect         Effect
+		check          bool
+		attempts       int
+		faults, lapses int
 	}{
-		{"one-shot", OneShot, false, 2, 2, 2},
-		{"one-shot with check", OneShot, true, 2, 2, 2},
-		{"repeatable", Repeatable, false, 2, 2, 2},
-		{"transactional", Transactional, false, 2, 2, 4},
-		{"three one-shot", OneShot, false, 3, 1, 1},
-		{"three one-shot with check", OneShot, true, 3, 1, 1},
-		{"three repeatable", Repeatable, false, 3, 1, 1},
+		{"one-shot", OneShot, false, 2, 2, 1},
+		{"one-shot with check", OneShot, true, 2, 2, 1},
+		{"repeatable", Repeatable, false, 2, 1, 1},
+		{"transactional", Transactional, false, 2, 3, 2},
+		{"three one-shot", OneShot, false, 3, 1, 0},
+		{"three one-shot with check", OneShot, true, 3, 1, 0},
+		{"three repeatable", Repeatable, false, 3, 1, 0},
 		{"three transactional", Transactional, false, 3, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -361,14 +416,14 @@ func TestEveryInterleaving(t *testing.T) {
 				if tc.attempts > 2 {
 					t.Skip("EXPLORE=full runs it")
 				}
-				tc.crashes, tc.lapses = 1, 1
+				tc.faults, tc.lapses = 1, 1
 			}
 			var choices []int
 			runs, tolds := 0, map[string]int{}
 			start := time.Now()
 			for {
 				x := &exploration{effect: tc.effect, check: tc.check, attempts: []string{"first", "second", "third"}[:tc.attempts], choices: choices}
-				synctest.Test(t, func(t *testing.T) { x.explore(tc.crashes, tc.lapses) })
+				synctest.Test(t, func(t *testing.T) { x.explore(tc.faults, tc.lapses) })
 				runs++
 				tolds[x.told["last"]]++
 				if why := x.broken(); why != "" {

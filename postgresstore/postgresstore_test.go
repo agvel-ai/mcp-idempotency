@@ -3,6 +3,7 @@ package postgresstore_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -14,7 +15,8 @@ import (
 	"github.com/ashwingopalsamy/mcp-idempotency"
 	"github.com/ashwingopalsamy/mcp-idempotency/postgresstore"
 	"github.com/ashwingopalsamy/mcp-idempotency/storetest"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // openDB opens the database the tests may write to. Every test makes tables of
@@ -154,6 +156,92 @@ func TestLostConnection(t *testing.T) {
 	if n := e.Count(t); n != 0 {
 		t.Fatalf("%d effects", n)
 	}
+}
+
+// The server commits, but its answer never comes. The store finds out that it
+// did, instead of leaving a key held that nobody knows of.
+func TestLostAnswerToCommit(t *testing.T) {
+	cfg, err := pgx.ParseConfig(os.Getenv("IDEMPOTENCY_TEST_POSTGRES"))
+	if os.Getenv("IDEMPOTENCY_TEST_POSTGRES") == "" || err != nil {
+		t.Skip("IDEMPOTENCY_TEST_POSTGRES is not set: ", err)
+	}
+	lossy := &lossyConnector{Connector: stdlib.GetConnector(*cfg)}
+	db := sql.OpenDB(lossy)
+	t.Cleanup(func() { db.Close() })
+	s, e := newTx(t, db)
+	ctx := t.Context()
+
+	for _, takeover := range []bool{false, true} {
+		key := fmt.Sprint("takeover ", takeover)
+		if takeover {
+			if _, err := s.Acquire(ctx, key, "fp", 0, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lossy.lose.Store(true)
+		r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour)
+		if err != nil || r.State != idempotency.Acquired || r.TakenOver != takeover {
+			t.Fatalf("Acquire: %+v, %v", r, err)
+		}
+		if lossy.lose.Load() {
+			t.Fatal("no answer was lost")
+		}
+		if err := s.Complete(ctx, key, r.Token, []byte(`{}`), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, tx, err := s.Begin(ctx, "tx", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.SQL().Exec(e.Insert); err != nil {
+		t.Fatal(err)
+	}
+	lossy.lose.Store(true)
+	if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if n := e.Count(t); n != 1 {
+		t.Fatalf("%d effects", n)
+	}
+}
+
+// lossyConnector makes connections that lose the answer to one commit.
+type lossyConnector struct {
+	driver.Connector
+	lose atomic.Bool
+}
+
+func (c *lossyConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return lossyConn{conn.(*stdlib.Conn), &c.lose}, nil
+}
+
+type lossyConn struct {
+	*stdlib.Conn
+	lose *atomic.Bool
+}
+
+func (c lossyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.BeginTx(ctx, opts)
+	return lossyTx{tx, c.lose}, err
+}
+
+type lossyTx struct {
+	driver.Tx
+	lose *atomic.Bool
+}
+
+func (tx lossyTx) Commit() error {
+	err := tx.Tx.Commit()
+	if err == nil && tx.lose.CompareAndSwap(true, false) {
+		return errors.New("connection lost")
+	}
+	return err
 }
 
 func TestExpiredRowsAreSwept(t *testing.T) {
