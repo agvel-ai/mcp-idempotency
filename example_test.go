@@ -29,15 +29,16 @@ func Example() {
 		Name:        "refund",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in refundIn) (*mcp.CallToolResult, any, error) {
-		// Pass the key on to the payment provider too, so a crash between
-		// its side effect and the store's write is still safe.
+		// Send the key to the payment provider, which then refunds once per
+		// key. That is what makes this tool Repeatable.
 		_ = idempotency.KeyFromContext(ctx)
 		refunds++
 		return nil, map[string]any{"refund_id": "re_1"}, nil
 	})
 	srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{
 		// Scope keys by tenant in a server with more than one caller.
-		Scope: idempotency.SingleTenant,
+		Scope:   idempotency.SingleTenant,
+		Effects: map[string]idempotency.Effect{"refund": idempotency.Repeatable},
 	}))
 
 	// Client.
@@ -62,9 +63,9 @@ func Example() {
 	args := refundIn{ChargeID: "ch_123", AmountMinor: 500}
 	for range 2 {
 		res, err := cs.CallTool(call, &mcp.CallToolParams{Name: "refund", Arguments: args})
-		var unknown *idempotency.OutcomeUnknownError
+		unknown, _ := errors.AsType[*idempotency.OutcomeUnknownError](err)
 		switch {
-		case errors.As(err, &unknown):
+		case unknown != nil:
 			// Retries ran out with no answer. Reconcile with the same key
 			// later; never call again with a new one.
 			fmt.Println("unknown outcome for", unknown.Key)
