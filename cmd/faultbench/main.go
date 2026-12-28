@@ -13,7 +13,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,7 +55,7 @@ func (l *ledger) stats() (charged, dups int) {
 		charged++
 		dups += c - 1
 	}
-	return
+	return charged, dups
 }
 
 type strategy struct {
@@ -81,32 +80,7 @@ func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, err
 	ctx := context.Background()
 	l := &ledger{n: map[string]int{}}
 
-	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
-	destructive := true
-	mcp.AddTool(srv, &mcp.Tool{Name: "charge", Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive}},
-		func(ctx context.Context, req *mcp.CallToolRequest, in chargeIn) (*mcp.CallToolResult, any, error) {
-			if s.natural {
-				l.addOnce(in.OrderID)
-			} else {
-				l.add(in.OrderID)
-			}
-			var n int
-			fmt.Sscanf(in.OrderID, "o%d", &n)
-			if sc.slow > 0 && n%3 == 0 {
-				// Charged; now writing the receipt. A caller that gives up
-				// cancels this, and the handler reports the cancellation.
-				select {
-				case <-time.After(sc.slow):
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				}
-			}
-			return nil, nil, nil
-		})
-	if s.dedupe {
-		srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{Scope: idempotency.SingleTenant}))
-	}
+	srv := newServer(s, sc, l)
 
 	inj := faults.New(sc.rates, seed)
 	var sends atomic.Int64
@@ -118,7 +92,6 @@ func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, err
 			return next(ctx, method, req)
 		}
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil)
 	var mws []mcp.Middleware
 	if s.retry != nil {
 		o := *s.retry
@@ -126,22 +99,11 @@ func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, err
 		o.AttemptTimeout = sc.timeout
 		mws = append(mws, idempotency.Retry(o))
 	}
-	client.AddSendingMiddleware(append(mws, count, inj.Middleware())...)
-
-	ct, st := mcp.NewInMemoryTransports()
-	ss, err := srv.Connect(ctx, st, nil)
+	cs, closeSession, err := connect(ctx, srv, append(mws, count, inj.Middleware())...)
 	if err != nil {
 		return result{}, err
 	}
-	defer ss.Close()
-	cs, err := client.Connect(ctx, ct, nil)
-	if err != nil {
-		return result{}, err
-	}
-	defer cs.Close()
-	if _, err := cs.ListTools(ctx, nil); err != nil {
-		return result{}, err
-	}
+	defer closeSession()
 
 	var ok, unknown, failed atomic.Int64
 	jobs := make(chan int)
@@ -174,6 +136,62 @@ func run(s strategy, orders, workers int, sc scenario, seed uint64) (result, err
 	wg.Wait()
 	charged, dups := l.stats()
 	return result{int(ok.Load()), int(unknown.Load()), int(failed.Load()), charged, dups, sends.Load()}, nil
+}
+
+// newServer builds the server with the "charge" tool, behind Dedupe if the
+// strategy uses it.
+func newServer(s strategy, sc scenario, l *ledger) *mcp.Server {
+	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
+	mcp.AddTool(srv, &mcp.Tool{Name: "charge", Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)}},
+		func(ctx context.Context, req *mcp.CallToolRequest, in chargeIn) (*mcp.CallToolResult, any, error) {
+			if s.natural {
+				l.addOnce(in.OrderID)
+			} else {
+				l.add(in.OrderID)
+			}
+			var n int
+			fmt.Sscanf(in.OrderID, "o%d", &n)
+			if sc.slow > 0 && n%3 == 0 {
+				// Charged; now writing the receipt. A caller that gives up
+				// cancels this, and the handler reports the cancellation.
+				select {
+				case <-time.After(sc.slow):
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			}
+			return nil, nil, nil
+		})
+	if s.dedupe {
+		srv.AddReceivingMiddleware(idempotency.Dedupe(idempotency.NewMemoryStore(), idempotency.DedupeOptions{Scope: idempotency.SingleTenant}))
+	}
+	return srv
+}
+
+// connect joins a new client, sending through mws, to srv in memory.
+func connect(ctx context.Context, srv *mcp.Server, mws ...mcp.Middleware) (*mcp.ClientSession, func(), error) {
+	client := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil)
+	client.AddSendingMiddleware(mws...)
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	cs, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		ss.Close()
+		return nil, nil, err
+	}
+	closeBoth := func() {
+		cs.Close()
+		ss.Close()
+	}
+	if _, err := cs.ListTools(ctx, nil); err != nil {
+		closeBoth()
+		return nil, nil, err
+	}
+	return cs, closeBoth, nil
 }
 
 func main() {
@@ -226,7 +244,6 @@ func main() {
 			pct(sum.ok, total), pct(sum.unknown, total), pct(sum.failed, total), pct(sum.charged, total),
 			sum.dups, float64(sum.sends)/float64(total))
 	}
-	os.Exit(0)
 }
 
 func pct(n, of int) string { return fmt.Sprintf("%.1f%%", 100*float64(n)/float64(of)) }

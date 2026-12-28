@@ -1,14 +1,11 @@
 package main
 
-// Client-side strategies. Each is sending middleware placed outside the
-// sends counter and the fault injector, so every attempt is counted and
-// rolls its own fault.
-
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	mrand "math/rand/v2"
 	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency"
@@ -25,8 +22,8 @@ func randomKey() string {
 // noAnswer reports a failure where the server may have run the call: a
 // transport error or an attempt timeout, as opposed to a JSON-RPC error.
 func noAnswer(ctx context.Context, err error) bool {
-	var we *jsonrpc.Error
-	return err != nil && !errors.As(err, &we) && ctx.Err() == nil
+	_, answered := errors.AsType[*jsonrpc.Error](err)
+	return err != nil && !answered && ctx.Err() == nil
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -55,7 +52,7 @@ func attempt(ctx context.Context, sc scenario, next mcp.MethodHandler, method st
 // blindClient resends any call that got no answer, with no key: what an
 // unmodified agent host, or a gateway such as mcp-resile with a retry policy
 // on a write tool, does. Backoff is exponential with full jitter.
-func blindClient(maxAttempts int, base, max time.Duration) func(scenario, uint64) mcp.Middleware {
+func blindClient(maxAttempts int, base, maxDelay time.Duration) func(scenario, uint64) mcp.Middleware {
 	return func(sc scenario, seed uint64) mcp.Middleware {
 		return func(next mcp.MethodHandler) mcp.MethodHandler {
 			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -69,9 +66,7 @@ func blindClient(maxAttempts int, base, max time.Duration) func(scenario, uint64
 						return res, err
 					}
 					sleep(ctx, jitter(ceil))
-					if ceil *= 2; ceil > max {
-						ceil = max
-					}
+					ceil = min(ceil*2, maxDelay)
 				}
 			}
 		}
@@ -82,13 +77,7 @@ func jitter(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	var b [8]byte
-	rand.Read(b[:])
-	u := uint64(0)
-	for _, x := range b {
-		u = u<<8 | uint64(x)
-	}
-	return time.Duration(u % uint64(d))
+	return mrand.N(d)
 }
 
 // keyedClient attaches a key (the caller's, or a random one per logical call)

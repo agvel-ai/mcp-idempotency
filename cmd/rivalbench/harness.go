@@ -1,11 +1,5 @@
 package main
 
-// The shared harness: one in-memory MCP server with a "charge" tool, the
-// same seeded fault stream for every strategy, and the caller-side scoring.
-// Built on the same pieces as cmd/faultbench (go-sdk in-memory transports,
-// sending and receiving middleware), extended with crashes, slow handlers
-// and per-call intents so wrong results can be detected.
-
 import (
 	"context"
 	"errors"
@@ -65,7 +59,6 @@ func (l *ledger) get(intent string) int {
 	return l.n[intent]
 }
 
-// scenario parameters
 type scenario struct {
 	name      string
 	drop      float64 // request dropped before the server
@@ -98,7 +91,7 @@ func (f *faultMW) roll() (drop, lose, crash bool) {
 	case b < f.sc.lose:
 		return false, true, false
 	}
-	return
+	return false, false, false
 }
 
 func (f *faultMW) mw(next mcp.MethodHandler) mcp.MethodHandler {
@@ -149,14 +142,10 @@ type callOutcome struct {
 func classify(intent string, res *mcp.CallToolResult, err error) callOutcome {
 	o := callOutcome{intent: intent}
 	if err != nil {
-		var we *jsonrpc.Error
-		switch {
-		case errors.Is(err, idempotency.ErrOutcomeUnknown):
+		o.class = "failed"
+		we, isRPC := errors.AsType[*jsonrpc.Error](err)
+		if errors.Is(err, idempotency.ErrOutcomeUnknown) || isRPC && strings.Contains(string(we.Data), metaUnknown) {
 			o.class = "unknown"
-		case errors.As(err, &we) && strings.Contains(string(we.Data), metaUnknown):
-			o.class = "unknown"
-		default:
-			o.class = "failed"
 		}
 		return o
 	}
@@ -194,7 +183,6 @@ func (m *metrics) add(o metrics) {
 	m.sends += o.sends
 }
 
-// job is a group of logical calls: sequential, or concurrent if conc.
 type call struct {
 	session int // 0 = tenant A, 1 = tenant B
 	intent  string
@@ -202,6 +190,7 @@ type call struct {
 	key     string // explicit caller key ("" = strategy default)
 }
 
+// job is a group of logical calls: sequential, or concurrent if conc.
 type job struct {
 	conc  bool
 	calls []call
@@ -240,16 +229,68 @@ func jobs(sc scenario, n int) []job {
 	return js
 }
 
-// run executes one strategy on one scenario with one seed.
+// run executes one strategy on one scenario with one seed: an in-memory MCP
+// server, the same seeded fault stream for every strategy, and scoring from
+// the caller's side.
 func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error) {
 	ctx := context.Background()
 	l := &ledger{n: map[string]int{}}
 	env := &serverEnv{sc: sc, rng: rand.New(rand.NewPCG(seed, 0xabcdef))}
+	srv := newServer(st, env, l)
+	if env.onClose != nil {
+		defer env.onClose()
+	}
 
+	sessions := 1
+	if sc.shape == "tenants" {
+		sessions = 2
+	}
+	var sends atomic.Int64
+	count := func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" {
+				sends.Add(1)
+			}
+			return next(ctx, method, req)
+		}
+	}
+	fm := &faultMW{sc: sc, rng: rand.New(rand.NewPCG(seed, seed^0x5851f42d4c957f2d))}
+	var css []*mcp.ClientSession
+	for range sessions {
+		var mws []mcp.Middleware
+		if st.client != nil {
+			mws = append(mws, st.client(sc, seed))
+		}
+		// The strategy goes outside the counter and the injector, so every
+		// attempt is counted and rolls its own fault.
+		cs, closeSession, err := connect(ctx, srv, append(mws, count, fm.mw)...)
+		if err != nil {
+			return metrics{}, err
+		}
+		defer closeSession()
+		css = append(css, cs)
+	}
+
+	var timeout time.Duration
+	if !st.ownTimeout {
+		timeout = sc.attemptTO
+	}
+	outs := runJobs(jobs(sc, n), workers, func(c call) callOutcome {
+		return charge(ctx, css[c.session], c, timeout)
+	})
+	time.Sleep(scaled(2 * time.Second)) // let cancelled handlers finish
+
+	m := score(outs, l)
+	m.sends = sends.Load()
+	return m, nil
+}
+
+// newServer builds the server with the "charge" tool behind the strategy's
+// server-side model, if it has one.
+func newServer(st strategy, env *serverEnv, l *ledger) *mcp.Server {
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "payments"}, &mcp.ServerOptions{Capabilities: caps})
-	destructive := true
-	mcp.AddTool(srv, &mcp.Tool{Name: "charge", Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive}},
+	mcp.AddTool(srv, &mcp.Tool{Name: "charge", Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)}},
 		func(ctx context.Context, req *mcp.CallToolRequest, in chargeIn) (*mcp.CallToolResult, any, error) {
 			intent, _ := req.Params.Meta[metaIntent].(string)
 			l.add(intent) // the side effect happens first
@@ -270,66 +311,52 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 	if st.server != nil {
 		srv.AddReceivingMiddleware(st.server(env))
 	}
-	if env.onClose != nil {
-		defer env.onClose()
-	}
+	return srv
+}
 
-	sessions := 1
-	if sc.shape == "tenants" {
-		sessions = 2
+// connect joins a new client, sending through mws, to srv in memory.
+func connect(ctx context.Context, srv *mcp.Server, mws ...mcp.Middleware) (*mcp.ClientSession, func(), error) {
+	client := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil)
+	client.AddSendingMiddleware(mws...)
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		return nil, nil, err
 	}
-	var sends atomic.Int64
-	count := func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "tools/call" {
-				sends.Add(1)
-			}
-			return next(ctx, method, req)
-		}
+	cs, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		ss.Close()
+		return nil, nil, err
 	}
-	fm := &faultMW{sc: sc, rng: rand.New(rand.NewPCG(seed, seed^0x5851f42d4c957f2d))}
-	var css []*mcp.ClientSession
-	for s := range sessions {
-		client := mcp.NewClient(&mcp.Implementation{Name: "agent"}, nil)
-		var mws []mcp.Middleware
-		if st.client != nil {
-			mws = append(mws, st.client(sc, seed))
-		}
-		client.AddSendingMiddleware(append(mws, count, fm.mw)...)
-		ct, stt := mcp.NewInMemoryTransports()
-		ss, err := srv.Connect(ctx, stt, nil)
-		if err != nil {
-			return metrics{}, err
-		}
-		defer ss.Close()
-		cs, err := client.Connect(ctx, ct, nil)
-		if err != nil {
-			return metrics{}, err
-		}
-		defer cs.Close()
-		if _, err := cs.ListTools(ctx, nil); err != nil {
-			return metrics{}, err
-		}
-		css = append(css, cs)
-		_ = s
+	closeBoth := func() {
+		cs.Close()
+		ss.Close()
 	}
+	if _, err := cs.ListTools(ctx, nil); err != nil {
+		closeBoth()
+		return nil, nil, err
+	}
+	return cs, closeBoth, nil
+}
 
-	tenants := []string{"tenant-a", "tenant-b"}
-	doCall := func(c call) callOutcome {
-		meta := mcp.Meta{metaIntent: c.intent, metaTenant: tenants[c.session]}
-		if c.key != "" {
-			meta[metaKey] = c.key
-		}
-		cctx := ctx
-		if sc.attemptTO > 0 && !st.ownTimeout {
-			var cancel context.CancelFunc
-			cctx, cancel = context.WithTimeout(ctx, sc.attemptTO)
-			defer cancel()
-		}
-		res, err := css[c.session].CallTool(cctx, &mcp.CallToolParams{Name: "charge", Arguments: c.args, Meta: meta})
-		return classify(c.intent, res, err)
+// charge makes one logical call. A zero timeout leaves it to the strategy.
+func charge(ctx context.Context, cs *mcp.ClientSession, c call, timeout time.Duration) callOutcome {
+	tenants := [...]string{"tenant-a", "tenant-b"}
+	meta := mcp.Meta{metaIntent: c.intent, metaTenant: tenants[c.session]}
+	if c.key != "" {
+		meta[metaKey] = c.key
 	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: c.args, Meta: meta})
+	return classify(c.intent, res, err)
+}
 
+// runJobs runs the jobs on a pool of workers and collects every outcome.
+func runJobs(js []job, workers int, do func(call) callOutcome) []callOutcome {
 	var mu sync.Mutex
 	var outs []callOutcome
 	ch := make(chan job)
@@ -337,22 +364,16 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 	for range workers {
 		wg.Go(func() {
 			for j := range ch {
-				var local []callOutcome
+				local := make([]callOutcome, len(j.calls))
 				if j.conc {
-					var jm sync.Mutex
 					var jw sync.WaitGroup
-					for _, c := range j.calls {
-						jw.Go(func() {
-							o := doCall(c)
-							jm.Lock()
-							local = append(local, o)
-							jm.Unlock()
-						})
+					for i, c := range j.calls {
+						jw.Go(func() { local[i] = do(c) })
 					}
 					jw.Wait()
 				} else {
-					for _, c := range j.calls {
-						local = append(local, doCall(c))
+					for i, c := range j.calls {
+						local[i] = do(c)
 					}
 				}
 				mu.Lock()
@@ -361,14 +382,16 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 			}
 		})
 	}
-	js := jobs(sc, n)
 	for _, j := range js {
 		ch <- j
 	}
 	close(ch)
 	wg.Wait()
-	time.Sleep(scaled(2 * time.Second)) // let cancelled handlers finish
+	return outs
+}
 
+// score compares what each caller was told with what the ledger holds.
+func score(outs []callOutcome, l *ledger) metrics {
 	var m metrics
 	intents := map[string]bool{}
 	for _, o := range outs {
@@ -391,6 +414,7 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 				m.falseFail++
 			}
 		}
+		// An intent can be called twice; count its duplicates once.
 		if !intents[o.intent] {
 			intents[o.intent] = true
 			if effects > 1 {
@@ -398,8 +422,7 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 			}
 		}
 	}
-	m.sends = sends.Load()
-	return m, nil
+	return m
 }
 
 // serverEnv is what server-side models see of the scenario.
