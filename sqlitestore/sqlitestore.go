@@ -187,7 +187,7 @@ func dsn(abs string) string {
 // Close closes the file. Keys stay in it.
 func (s *Store) Close() error {
 	s.writer.close()
-	s.log.Stop(errClosed, s.log.file.close)
+	s.log.Stop(nil, s.log.file.close) // those who have written can still wait for a sync
 	return errors.Join(s.read.close(), s.db.Close())
 }
 

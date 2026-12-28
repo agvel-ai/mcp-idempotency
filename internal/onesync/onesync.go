@@ -65,7 +65,7 @@ func (g *Group) Wait() error {
 	if err != nil {
 		// The system may have dropped what it could not write, and the next
 		// sync would not say so. Nothing here can be relied on any more.
-		g.fail(err)
+		g.fail(fmt.Errorf("the disk has failed before: %w", err))
 	}
 	r.err = err
 	close(r.over)
@@ -80,20 +80,20 @@ func (g *Group) fail(err error) {
 	}
 }
 
-// Failed returns an error if a sync has failed, or after Stop.
+// Failed returns an error if a sync has failed, or that of Stop.
 func (g *Group) Failed() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.err != nil {
-		return fmt.Errorf("not synced to disk since: %w", g.err)
-	}
-	return nil
+	return g.err
 }
 
-// Stop waits for the sync that runs, lets no other begin, and calls clean.
+// Stop waits for the sync that runs, and calls clean before another begins. With an
+// error, none does.
 func (g *Group) Stop(err error, clean func()) {
 	g.turn.Lock()
 	defer g.turn.Unlock()
-	g.fail(err)
+	if err != nil {
+		g.fail(err)
+	}
 	clean()
 }

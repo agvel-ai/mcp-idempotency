@@ -442,6 +442,40 @@ func TestOneChangeFailsAlone(t *testing.T) {
 	}
 }
 
+// A call that is told it did not get the key, as the store is closing, must not leave
+// it taken.
+func TestCloseDuringCalls(t *testing.T) {
+	refused := 0
+	for round := range 40 {
+		path := filepath.Join(t.TempDir(), "keys.db")
+		s := open(t, path)
+		var wg sync.WaitGroup
+		failed := make([]string, 32)
+		for w := range failed {
+			wg.Go(func() {
+				for i := 0; failed[w] == ""; i++ {
+					key := fmt.Sprint(w, "-", i)
+					if _, err := s.Acquire(t.Context(), key, "fp", time.Minute, time.Hour); err != nil {
+						failed[w] = key
+					}
+				}
+			})
+		}
+		time.Sleep(time.Duration(round) * 500 * time.Microsecond)
+		s.Close()
+		wg.Wait()
+		s = open(t, path)
+		for _, key := range failed {
+			refused++
+			if r, err := s.Lookup(t.Context(), key); err != nil || r.State != idempotency.Free {
+				t.Errorf("%s: %v (%v)", key, r.State, err)
+			}
+		}
+		s.Close()
+	}
+	t.Logf("%d calls refused", refused)
+}
+
 func TestClosedStoreFails(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
 	s.Close()
