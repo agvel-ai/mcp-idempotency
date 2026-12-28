@@ -68,7 +68,7 @@ func (w *writer) do(ctx context.Context, do change) error {
 		if j.taken.CompareAndSwap(false, true) {
 			return ctx.Err()
 		}
-		<-j.over // it is being made, which takes no time
+		<-j.over // it is being made, and may last
 		return j.err
 	}
 }

@@ -353,7 +353,7 @@ const settleTimeout = 5 * time.Second
 // not say if it was committed. If it was, the call holds the key after all, as
 // was says.
 //
-// If ctx ends, it returns at once, and the key is freed later if it was taken.
+// If ctx ends, it returns at once, and a key that was taken is given back later.
 func (s *Store) lostClaim(ctx context.Context, key string, lease, keep time.Duration, was idempotency.Record, cause error) (idempotency.Record, error) {
 	type answer struct {
 		rec idempotency.Record
@@ -367,8 +367,14 @@ func (s *Store) lostClaim(ctx context.Context, key string, lease, keep time.Dura
 		select {
 		case found <- answer{rec, err}:
 		case <-ctx.Done():
-			if err == nil && rec.State == idempotency.Acquired {
-				s.Release(settle, key, rec.Token) // or the hold lapses
+			// If this fails too, the hold lapses.
+			switch {
+			case err != nil || rec.State != idempotency.Acquired:
+			case rec.TakenOver:
+				// The key says that an earlier call vanished, so it must stay.
+				s.Extend(settle, key, rec.Token, 0)
+			default:
+				s.Release(settle, key, rec.Token)
 			}
 		}
 	}()

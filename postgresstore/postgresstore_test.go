@@ -393,18 +393,17 @@ func TestAcquireEndsWithContext(t *testing.T) {
 			t.Errorf("returned after %v", d)
 		}
 	}
-	free := func(key string) {
+	becomes := func(key string, want idempotency.State) {
 		t.Helper()
 		for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
 			r, err := s.Lookup(t.Context(), key)
-			if err == nil && r.State == idempotency.Free {
-				break
+			if err == nil && r.State == want {
+				return
 			}
 			if time.Since(began) > 5*time.Second {
 				t.Fatalf("still %+v, %v", r, err)
 			}
 		}
-		acquired(t, s, key)
 	}
 
 	tx, err := db.Begin()
@@ -419,12 +418,29 @@ func TestAcquireEndsWithContext(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	free("locked")
+	becomes("locked", idempotency.Free)
+	acquired(t, s, "locked")
 
 	lossy.loseClaim.Store(true)
-	lossy.outage.Store(3)
+	lossy.outage.Store(1000) // longer than the caller waits
 	giveUp("committed")
-	free("committed")
+	lossy.outage.Store(0)
+	becomes("committed", idempotency.Free)
+	acquired(t, s, "committed")
+
+	// If the claim took over from a call that vanished, that call may have acted,
+	// and the next retry has to know.
+	if _, err := s.Acquire(t.Context(), "vanished", "fp", 0, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	lossy.lose.Store(true)
+	lossy.outage.Store(1000) // longer than the caller waits
+	giveUp("vanished")
+	lossy.outage.Store(0)
+	becomes("vanished", idempotency.Lapsed)
+	if r, err := s.Acquire(t.Context(), "vanished", "fp", time.Minute, time.Hour); err != nil || r.State != idempotency.Acquired || !r.TakenOver {
+		t.Errorf("Acquire after a vanished call: %+v, %v", r, err)
+	}
 }
 
 // When the database refuses a claim there is nothing to find out, so the error
@@ -770,14 +786,8 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 	}
 
 	// A server that never sees many calls, and one that has only transactions.
+	s2, table := newStore(t, db)
 	add(100)
-	if _, err := db.Exec(`VACUUM FULL ` + table); err != nil {
-		t.Fatal(err)
-	}
-	s2, err := postgresstore.New(db, postgresstore.Options{Table: table})
-	if err != nil {
-		t.Fatal(err)
-	}
 	_, tx, err := s2.Begin(ctx, "tx", "fp", time.Minute, time.Hour)
 	if err != nil {
 		t.Fatal(err)
