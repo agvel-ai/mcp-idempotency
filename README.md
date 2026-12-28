@@ -128,8 +128,8 @@ between: 1,015,500 orders, none with a second effect or a false answer.
 **In a published study, against other tools' real code.** A
 [study](https://github.com/adamlahbib/mcp-retry-safety-replication) by someone else
 runs five MCP retry tools through up to 13 cases, 50 times each. With this library added on
-the same machine, `sqlitestore` with a `Scope` was right in 10 of the 11 single-server
-cases and `postgresstore` in both two-server cases. It ran the call twice in one: when
+the same machine, `sqlitestore` and `filestore` with a `Scope` were right in 10 of the 11
+single-server cases and `postgresstore` in both two-server cases. The call ran twice in one: when
 the client makes a new key for each retry, the server cannot tell that it is a retry.
 [mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency) at its safest
 settings scored the same, so this is a tie, not a win

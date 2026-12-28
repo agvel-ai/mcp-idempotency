@@ -4,7 +4,7 @@ S1 lost response; S1d the client makes a new key for each retry; S2 slow call; S
 S4 restart; S6 deliberate repeat; S7 another user's change in between; S8 reworded retry; S9 two users, one key;
 S10 eight calls at once; S11 key reused for another request; S2b server stalled past its lease; S12 as S10 on two servers.
 
-Fixed timing, 7250 runs
+Fixed timing, 7800 runs
                                                        S1  S1d   S2   S3   S4   S6   S7   S8   S9  S10  S11  S2b  S12
 no layer                                                0    0    0    0    0   50   50    0   50    0   50    -    -
 mcp-idempotent, derived keys                           50   50   50    0    0    0    0    0   50   50   50    -    -
@@ -21,13 +21,14 @@ epistemic-guard                                        50    0   50   49   50   
 mcp-idempotency, MemoryStore                           50    0   50    0    0   50   50   50   50   50   50    -    -
 mcp-idempotency, sqlitestore, SingleTenant             50    0   50   50   50   50   50   50    0   50   50    -    -
 mcp-idempotency, sqlitestore, Scope by user            50    0   50   50   50   50   50   50   50   50   50    -    -
+mcp-idempotency, filestore, Scope by user              50    0   50   50   50   50   50   50   50   50   50    -    -
 two servers: no layer                                   -    -    -    -    -    -    -    -    -    -    -    0    0
 two servers: mcp-tool-idempotency, defaults             -    -    -    -    -    -    -    -    -    -    -    0   50
 two servers: mcp-tool-idempotency, safest settings      -    -    -    -    -    -    -    -    -    -    -   50   50
 two servers: mcp-retry-safe                             -    -    -    -    -    -    -    -    -    -    -    0   50
 two servers: mcp-idempotency, postgresstore             -    -    -    -    -    -    -    -    -    -    -   50   50
 
-Random timing, 6600 runs
+Random timing, 7150 runs
                                                        S1  S1d   S2   S3   S4   S6   S7   S8   S9  S10  S11  S2b  S12
 no layer                                                0    0    0    0    0   50   50    0   50    0   50    -    -
 mcp-idempotent, derived keys                           50   50   50    0    0    0    0    0   50   50   50    -    -
@@ -41,6 +42,7 @@ epistemic-guard                                        50    0   50   50   50   
 mcp-idempotency, MemoryStore                           50    0   50    0    0   50   50   50   50   50   50    -    -
 mcp-idempotency, sqlitestore, SingleTenant             50    0   50   50   50   50   50   50    0   50   50    -    -
 mcp-idempotency, sqlitestore, Scope by user            50    0   50   50   50   50   50   50   50   50   50    -    -
+mcp-idempotency, filestore, Scope by user              50    0   50   50   50   50   50   50   50   50   50    -    -
 
 Rerun of two cases, 100 runs
                                                        S1  S1d   S2   S3   S4   S6   S7   S8   S9  S10  S11  S2b  S12

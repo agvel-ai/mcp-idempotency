@@ -218,7 +218,7 @@ table, which was made by killing real servers on PostgreSQL.
 [Deduplication Is Not Intent](https://github.com/adamlahbib/mcp-retry-safety-replication)
 (commit fe3b87c) is somebody else's study. It runs the real code of five MCP retry tools
 through up to 13 cases, 50 times each, and checks what really happened against what the
-client was told. Here all of it was run again with mcp-idempotency added: 13,850 runs on
+client was told. Here all of it was run again with mcp-idempotency added: 14,950 runs on
 28 December 2026 ([raw](results/retry-study.txt)).
 
 Each result below was the same in all 50 runs, apart from two epistemic-guard runs explained further down. The single-server cases were repeated with
@@ -226,7 +226,7 @@ random timing, with the same result.
 
 | one server, durable store | gave a wrong result without saying so |
 |---|---|
-| **mcp-idempotency, `sqlitestore`, Scope by user** | new key on each retry |
+| **mcp-idempotency, `sqlitestore` or `filestore`, Scope by user** | new key on each retry |
 | mcp-tool-idempotency, safest settings, scoped by user | new key on each retry |
 | cortex9-mcp-idempotency-journal, a session per user | new key on each retry |
 | mcp-idempotency, `sqlitestore`, SingleTenant | new key on each retry; two users with one key |
@@ -250,7 +250,7 @@ What to know before relying on it:
 - The author of this library ran it. The expected results were written down first, and all came out.
 - The study tests scoping only with two users who share a key, so the scoped rows for
   the other tools combine that case with their unscoped runs of the rest. The scoped
-  mcp-idempotency row ran every case.
+  mcp-idempotency row ran every case, with each store.
 - The other tools' results match the published ones in all 209 cells, after one
   correction. Two epistemic-guard cells lost one run each because another program held the
   TCP port the study picked. Both cells were rerun, 50 times each, and came out as published.
