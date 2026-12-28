@@ -412,6 +412,56 @@ func (s *releaseFails) Release(ctx context.Context, key, token string) error {
 	return s.MemoryStore.Release(ctx, key, token)
 }
 
+// The SDK hides a typed handler's wrapped error in an error result; a bare one
+// reaches Dedupe.
+func TestErrorFromTypedHandler(t *testing.T) {
+	bare := &jsonrpc.Error{Code: CodeOutcomeUnknown, Message: "downstream"}
+	for _, tc := range []struct {
+		err     error
+		unknown bool
+	}{{bare, true}, {fmt.Errorf("after charge: %w", bare), false}} {
+		runs := 0
+		srv := mcp.NewServer(&mcp.Implementation{Name: "s"}, nil)
+		mcp.AddTool(srv, &mcp.Tool{Name: "x"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			runs++
+			return nil, nil, tc.err
+		})
+		srv.AddReceivingMiddleware(Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant}))
+		ct, st := mcp.NewInMemoryTransports()
+		ss, err := srv.Connect(t.Context(), st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, err := mcp.NewClient(&mcp.Implementation{Name: "c"}, nil).Connect(t.Context(), ct, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "x", Meta: mcp.Meta{MetaKey: "k"}})
+			we, ok := errors.AsType[*jsonrpc.Error](err)
+			if unknown := ok && we.Code == CodeOutcomeUnknown; unknown != tc.unknown || (!unknown && !res.IsError) {
+				t.Errorf("%v: got %+v, %v", tc.err, res, err)
+			}
+		}
+		if runs != 1 {
+			t.Errorf("%v: ran %d times", tc.err, runs)
+		}
+		cs.Close()
+		ss.Close()
+	}
+}
+
+func TestReleaseFailureAfterInputRequest(t *testing.T) {
+	h := Dedupe(&releaseFails{NewMemoryStore(), 3}, DedupeOptions{Scope: SingleTenant})(
+		func(context.Context, string, mcp.Request) (mcp.Result, error) {
+			return &mcp.CallToolResult{RequestState: "s"}, nil
+		})
+	_, err := h(t.Context(), "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "x", Meta: mcp.Meta{MetaKey: "k"}}})
+	if we, ok := errors.AsType[*jsonrpc.Error](err); !ok || we.Code != CodeOutcomeUnknown {
+		t.Errorf("err = %v, want outcome unknown", err)
+	}
+}
+
 func TestReleaseFailure(t *testing.T) {
 	for _, tc := range []struct {
 		fails           int

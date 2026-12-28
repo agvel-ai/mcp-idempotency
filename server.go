@@ -141,12 +141,14 @@ func (o *DedupeOptions) defaults() {
 // [mcp.Server.AddReceivingMiddleware]. Every replica of a server must share
 // one store.
 //
-// A tool reports a failure with an error result, which is kept and replayed.
-// Any error the handler returns instead is answered as [CodeOutcomeUnknown],
-// because it does not say whether the tool acted first. The exception is a
-// bare [*jsonrpc.Error] with the code for invalid params or method not found:
-// it means the call was refused, and releases the key, so a handler must not
-// return one after it has acted.
+// An error result is kept and replayed like any other. That includes an error
+// from a handler added with [mcp.AddTool], which the SDK turns into an error
+// result unless it is a bare [*jsonrpc.Error]. An error that does reach Dedupe
+// (a bare one, or any error of a [mcp.ToolHandler]) is answered as
+// [CodeOutcomeUnknown], because it does not say whether the tool acted first.
+// The exception is a bare [*jsonrpc.Error] with the code for invalid params or
+// method not found: it means the call was refused, and releases the key, so a
+// handler must not return one after it has acted.
 //
 // Dedupe panics if store or opts.Scope is nil.
 func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
@@ -459,7 +461,10 @@ func (d *deduper) run(ctx context.Context, method string, req *mcp.CallToolReque
 		return res, nil
 	case err != nil || asksForInput(ctr):
 		// The call was refused before it ran, or asks for more input.
-		d.release(ctx, tool, storeKey, key, rec.Token)
+		if d.release(ctx, tool, storeKey, key, rec.Token) == errUnrecorded && err == nil {
+			// The answer to its question would be refused as a conflict.
+			return nil, outcomeUnknown(key, "asked for input, but the store could not free its key")
+		}
 		return res, err
 	}
 	enc, mErr := json.Marshal(ctr)
