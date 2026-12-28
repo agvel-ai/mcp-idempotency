@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ashwingopalsamy/mcp-idempotency/internal/jcs"
+	"github.com/agvel-ai/mcp-idempotency/internal/jcs"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )

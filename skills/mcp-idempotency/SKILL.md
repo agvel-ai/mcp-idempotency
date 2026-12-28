@@ -1,6 +1,6 @@
 ---
 name: mcp-idempotency
-description: Add github.com/ashwingopalsamy/mcp-idempotency to a Go MCP server or client so a retried tool call does not act twice. Use when a server built on github.com/modelcontextprotocol/go-sdk has tools that pay, send or write, when retries after timeouts or lost responses cause duplicates, or when handling idempotency keys or OutcomeUnknownError.
+description: Add github.com/agvel-ai/mcp-idempotency to a Go MCP server or client so a retried tool call does not act twice. Use when a server built on github.com/modelcontextprotocol/go-sdk has tools that pay, send or write, when retries after timeouts or lost responses cause duplicates, or when handling idempotency keys or OutcomeUnknownError.
 ---
 
 # Add mcp-idempotency
@@ -10,7 +10,7 @@ Middleware for the official Go SDK. A call carries a key in
 result. Needs Go 1.26; built and tested with go-sdk v1.9.1.
 
 ```sh
-go get github.com/ashwingopalsamy/mcp-idempotency
+go get github.com/agvel-ai/mcp-idempotency
 ```
 
 The package is `idempotency`; the durable stores are its subpackages

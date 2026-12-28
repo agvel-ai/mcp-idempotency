@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/internal/sqltx"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/internal/sqltx"
 )
 
 // idleTimeout is d as a value for idle_in_transaction_session_timeout.

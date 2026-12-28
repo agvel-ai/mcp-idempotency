@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/sqlitestore"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/sqlitestore"
 )
 
 // Whatever a caller has been told must still be so after a power cut, which

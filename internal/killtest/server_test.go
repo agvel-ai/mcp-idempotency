@@ -22,10 +22,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/filestore"
-	"github.com/ashwingopalsamy/mcp-idempotency/postgresstore"
-	"github.com/ashwingopalsamy/mcp-idempotency/sqlitestore"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/filestore"
+	"github.com/agvel-ai/mcp-idempotency/postgresstore"
+	"github.com/agvel-ai/mcp-idempotency/sqlitestore"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )

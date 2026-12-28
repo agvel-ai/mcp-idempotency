@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency"
 )
 
 // quick settles the two common cases in one statement: it takes a key that has

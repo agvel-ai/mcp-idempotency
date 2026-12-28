@@ -21,7 +21,7 @@ keeps the result under that key, and answers every retry with it. When nobody ca
 whether a call acted, the caller is told so, and gets the key to find out.
 
 ```sh
-go get github.com/ashwingopalsamy/mcp-idempotency
+go get github.com/agvel-ai/mcp-idempotency
 ```
 
 ```go

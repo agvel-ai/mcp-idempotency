@@ -7,7 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency"
 )
 
 // savepoint marks the point between the claim and the tool's writes.

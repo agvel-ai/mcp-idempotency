@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/postgresstore"
-	"github.com/ashwingopalsamy/mcp-idempotency/storetest"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/postgresstore"
+	"github.com/agvel-ai/mcp-idempotency/storetest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )

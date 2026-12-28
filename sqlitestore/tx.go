@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/internal/sqltx"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/internal/sqltx"
 	"modernc.org/sqlite"
 )
 

@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/ashwingopalsamy/mcp-idempotency/faults"
+	"github.com/agvel-ai/mcp-idempotency/faults"
 )
 
 // runOrders charges n distinct orders with the given concurrency and

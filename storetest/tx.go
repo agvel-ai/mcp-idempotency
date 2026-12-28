@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency"
 )
 
 // Effects lets [RunTx] write to a table of the store's database, as a

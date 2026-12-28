@@ -1,7 +1,7 @@
 # Security
 
 Report a vulnerability privately with
-[Report a vulnerability](https://github.com/ashwingopalsamy/mcp-idempotency/security/advisories/new).
+[Report a vulnerability](https://github.com/agvel-ai/mcp-idempotency/security/advisories/new).
 Please do not open a public issue or pull request.
 
 Include the version or commit, the store, the tool's effect, and the steps or a

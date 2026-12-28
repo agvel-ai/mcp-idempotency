@@ -3,8 +3,8 @@ package storetest_test
 import (
 	"testing"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/storetest"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/storetest"
 )
 
 func TestMemoryStore(t *testing.T) {

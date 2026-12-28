@@ -1,6 +1,6 @@
 goos: darwin
 goarch: arm64
-pkg: github.com/ashwingopalsamy/mcp-idempotency
+pkg: github.com/agvel-ai/mcp-idempotency
 cpu: Apple M4 Pro
 BenchmarkCall/read/plain-12         	    2000	     49199 ns/op	   31532 B/op	     323 allocs/op
 BenchmarkCall/read/retry-12         	    2000	     42687 ns/op	   31379 B/op	     323 allocs/op
@@ -14,14 +14,14 @@ BenchmarkMemoryStore-12             	    2000	       660.8 ns/op	     319 B/op	 
 PASS
 goos: darwin
 goarch: arm64
-pkg: github.com/ashwingopalsamy/mcp-idempotency/filestore
+pkg: github.com/agvel-ai/mcp-idempotency/filestore
 cpu: Apple M4 Pro
 BenchmarkStore-12            	    2000	   7471445 ns/op
 BenchmarkStoreParallel-12    	    2000	    406020 ns/op
 PASS
 goos: darwin
 goarch: arm64
-pkg: github.com/ashwingopalsamy/mcp-idempotency/sqlitestore
+pkg: github.com/agvel-ai/mcp-idempotency/sqlitestore
 cpu: Apple M4 Pro
 BenchmarkStore-12            	    2000	   7033319 ns/op
 BenchmarkStoreParallel-12    	    2000	    445464 ns/op

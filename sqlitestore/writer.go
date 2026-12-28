@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency"
 )
 
 // change is part of a transaction that holds the write lock. Waiting for that can

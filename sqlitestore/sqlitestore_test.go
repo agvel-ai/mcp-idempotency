@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ashwingopalsamy/mcp-idempotency"
-	"github.com/ashwingopalsamy/mcp-idempotency/sqlitestore"
-	"github.com/ashwingopalsamy/mcp-idempotency/storetest"
+	"github.com/agvel-ai/mcp-idempotency"
+	"github.com/agvel-ai/mcp-idempotency/sqlitestore"
+	"github.com/agvel-ai/mcp-idempotency/storetest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )

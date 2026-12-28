@@ -1,4 +1,4 @@
-module github.com/ashwingopalsamy/mcp-idempotency
+module github.com/agvel-ai/mcp-idempotency
 
 go 1.26.0
 
