@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"strings"
 
 	"github.com/ashwingopalsamy/mcp-idempotency/internal/jcs"
@@ -25,8 +28,9 @@ const MetaStatus = "idempotency-status"
 const (
 	StatusExecuted = "executed"
 	StatusReplayed = "replayed"
-	// StatusUnrecorded: the call ran, but its result could not be stored,
-	// so a retry after the lease lapses may run it again.
+	// StatusUnrecorded: the call ran, but the store could not be told how
+	// it ended. A retry after the lease lapses gets [CodeOutcomeUnknown],
+	// or runs the call again under [TakeoverRerun].
 	StatusUnrecorded = "unrecorded"
 )
 
@@ -127,25 +131,16 @@ func canonicalArgs(args any) ([]byte, error) {
 	return jcs.Transform(raw)
 }
 
-type writer interface{ Write([]byte) (int, error) }
-
 // writeField writes s with a length prefix, so ("ab","c") and ("a","bc")
 // hash differently.
-func writeField(w writer, s string) {
-	var n [8]byte
-	l := uint64(len(s))
-	for i := range n {
-		n[i] = byte(l >> (8 * i))
-	}
-	w.Write(n[:])
-	w.Write([]byte(s))
+func writeField(h hash.Hash, s string) {
+	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(s))))
+	io.WriteString(h, s)
 }
 
 func randomKey() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic("idempotency: crypto/rand: " + err.Error())
-	}
+	rand.Read(b[:]) // never fails
 	return "mcpk_" + hex.EncodeToString(b[:])
 }
 
@@ -161,7 +156,8 @@ type CallInfo struct {
 	// Fence grows with every acquisition of any key in the store. Send it
 	// with a write to a resource that keeps the highest fence it has seen
 	// per key and refuses lower ones: that stops a holder that stalled
-	// past its lease from writing after its successor did.
+	// past its lease from writing after its successor did. It counts only
+	// within one store: a [MemoryStore] starts again at 1 in a new process.
 	Fence uint64
 }
 

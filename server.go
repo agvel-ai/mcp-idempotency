@@ -102,8 +102,8 @@ type DedupeEvent struct {
 	// acted), "taken-over" (a vanished holder's key was taken; with
 	// TakeoverUnknown the outcome is then recorded as unknown),
 	// "lease-lost", "not-kept", "not-started" (the store failed before the
-	// call ran) or "unrecorded" (the call ran but its result could not be
-	// stored).
+	// call ran) or "unrecorded" (the call ran but the store could not be
+	// told how it ended).
 	Outcome string
 }
 
@@ -140,6 +140,13 @@ func (o *DedupeOptions) defaults() {
 // marks each covered tool in tools/list. Install it with
 // [mcp.Server.AddReceivingMiddleware]. Every replica of a server must share
 // one store.
+//
+// A tool reports a failure with an error result, which is kept and replayed.
+// Any error the handler returns instead is answered as [CodeOutcomeUnknown],
+// because it does not say whether the tool acted first. The exception is a
+// bare [*jsonrpc.Error] with the code for invalid params or method not found:
+// it means the call was refused, and releases the key, so a handler must not
+// return one after it has acted.
 //
 // Dedupe panics if store or opts.Scope is nil.
 func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
@@ -349,10 +356,7 @@ func (d *deduper) waitFor(ctx context.Context, key string, wait time.Duration) e
 		// have lapsed.
 		poll = d.opts.Lease
 	}
-	if poll > wait {
-		poll = wait
-	}
-	t := time.NewTimer(poll)
+	t := time.NewTimer(min(poll, wait))
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
@@ -405,8 +409,7 @@ func (d *deduper) run(ctx context.Context, method string, req *mcp.CallToolReque
 			}
 		}
 	}()
-	var stopOnce sync.Once
-	stopRenewing := func() { stopOnce.Do(func() { close(stop); <-renewed }) }
+	stopRenewing := sync.OnceFunc(func() { close(stop); <-renewed })
 	finished := false
 	defer func() {
 		stopRenewing()
@@ -428,16 +431,17 @@ func (d *deduper) run(ctx context.Context, method string, req *mcp.CallToolReque
 	}
 
 	ctr, _ := res.(*mcp.CallToolResult)
-	var rpcErr *jsonrpc.Error
 	cancelled := ctx.Err() != nil
 	switch {
 	case ctr != nil && err == nil && !asksForInput(ctr) && !d.opts.Cache(ctr):
 		// The tool says it did nothing and may be called again, whether
 		// or not the caller is still waiting.
-		d.release(ctx, tool, storeKey, key, rec.Token)
+		if d.release(ctx, tool, storeKey, key, rec.Token) == errUnrecorded {
+			return withStatus(ctr, key, StatusUnrecorded), nil
+		}
 		return withStatus(ctr, key, StatusExecuted), nil
 	case cancelled && (err != nil || ctr == nil || ctr.IsError),
-		err != nil && !errors.As(err, &rpcErr):
+		err != nil && !refused(err):
 		// Cancelled mid-run, or failed in a way that says nothing about
 		// whether it acted. A retry must not run it again, and the caller
 		// must not read the error as "it did not happen".
@@ -454,8 +458,7 @@ func (d *deduper) run(ctx context.Context, method string, req *mcp.CallToolReque
 		}
 		return res, nil
 	case err != nil || asksForInput(ctr):
-		// A protocol error (the call was refused before it ran), or a
-		// result that asks for more input.
+		// The call was refused before it ran, or asks for more input.
 		d.release(ctx, tool, storeKey, key, rec.Token)
 		return res, err
 	}
@@ -476,6 +479,15 @@ func (d *deduper) run(ctx context.Context, method string, req *mcp.CallToolReque
 	return withStatus(ctr, key, StatusExecuted), nil
 }
 
+// refused reports whether err says the call was turned down before its tool
+// ran, as the SDK answers for an unknown tool. The error must be bare: one
+// wrapped in another, or with any other code, may come from a server the tool
+// called after it acted.
+func refused(err error) bool {
+	we, ok := err.(*jsonrpc.Error)
+	return ok && (we.Code == jsonrpc.CodeInvalidParams || we.Code == jsonrpc.CodeMethodNotFound)
+}
+
 func errString(err error, r *mcp.CallToolResult) string {
 	if err != nil {
 		return err.Error()
@@ -490,11 +502,11 @@ func errString(err error, r *mcp.CallToolResult) string {
 	return "cancelled"
 }
 
-func (d *deduper) release(ctx context.Context, tool, storeKey, key, token string) {
-	sctx, cancel := d.storeCtx(ctx)
-	_ = d.store.Release(sctx, storeKey, token)
-	cancel()
-	d.event(tool, key, "released")
+// release forgets the key and reports the event, with the errors of finish.
+func (d *deduper) release(ctx context.Context, tool, storeKey, key, token string) error {
+	return d.settle(tool, key, "released", d.persist(ctx, func(ctx context.Context) error {
+		return d.store.Release(ctx, storeKey, token)
+	}))
 }
 
 var (
@@ -502,25 +514,34 @@ var (
 	errUnrecorded = errors.New("unrecorded")
 )
 
-// complete stores data under the key, retrying a failing store briefly.
+// complete stores data under the key.
 func (d *deduper) complete(ctx context.Context, storeKey, token string, data []byte) error {
-	var err error
-	for i := range 3 {
+	return d.persist(ctx, func(ctx context.Context) error {
+		return d.store.Complete(ctx, storeKey, token, data, d.opts.TTL)
+	})
+}
+
+// persist runs a write to the store, retrying briefly if it fails.
+func (d *deduper) persist(ctx context.Context, write func(context.Context) error) error {
+	for i := 0; ; i++ {
 		sctx, cancel := d.storeCtx(ctx)
-		err = d.store.Complete(sctx, storeKey, token, data, d.opts.TTL)
+		err := write(sctx)
 		cancel()
-		if err == nil || errors.Is(err, ErrNotHolder) {
+		if err == nil || errors.Is(err, ErrNotHolder) || i == 2 {
 			return err
 		}
-		time.Sleep(time.Duration(10<<i) * time.Millisecond)
+		time.Sleep(10 * time.Millisecond << i)
 	}
-	return err
 }
 
 // finish completes the key and reports the event. It returns errLost if
 // another call took the key over, and errUnrecorded if the store failed.
 func (d *deduper) finish(ctx context.Context, tool, storeKey, key, token string, data []byte, outcome string) error {
-	switch err := d.complete(ctx, storeKey, token, data); {
+	return d.settle(tool, key, outcome, d.complete(ctx, storeKey, token, data))
+}
+
+func (d *deduper) settle(tool, key, outcome string, err error) error {
+	switch {
 	case err == nil:
 		d.event(tool, key, outcome)
 		return nil
@@ -528,8 +549,8 @@ func (d *deduper) finish(ctx context.Context, tool, storeKey, key, token string,
 		d.event(tool, key, "lease-lost")
 		return errLost
 	default:
-		// The call ran, but a retry will not find its result and will
-		// run it again once the lease lapses. Say so on the result.
+		// The call ran, but the store does not say how it ended, so a
+		// retry finds a key whose holder vanished. Say so on the result.
 		d.event(tool, key, "unrecorded")
 		return errUnrecorded
 	}
