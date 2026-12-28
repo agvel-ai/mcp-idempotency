@@ -401,10 +401,9 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 	if c.effect == Transactional {
 		return c.serveTx(ctx)
 	}
+	rec := &c.rec
 	for {
 		began := time.Now()
-		var err error
-		rec := &c.rec
 		if *rec, err = c.store.Acquire(ctx, c.storeKey, c.fp, c.opts.Lease, c.opts.TTL); err != nil {
 			return nil, c.unavailable(err)
 		}
@@ -416,7 +415,7 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 			}
 			return c.run(ctx, rec, began)
 		}
-		if res, err, answered := c.answer(ctx, rec); answered {
+		if res, answered, err := c.answer(ctx, rec); answered {
 			return res, err
 		}
 	}
@@ -424,44 +423,44 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 
 // answer answers a duplicate from what the store says about its key, or waits
 // for the call that holds it and reports false.
-func (c *call) answer(ctx context.Context, rec *Record) (res mcp.Result, err error, answered bool) {
+func (c *call) answer(ctx context.Context, rec *Record) (res mcp.Result, answered bool, err error) {
 	if !fingerprintMatches(rec.Fingerprint, c.fp) {
 		c.event("conflict")
-		return nil, &jsonrpc.Error{Code: CodeKeyConflict,
-			Message: fmt.Sprintf("%s %q was already used with a different tool or arguments", MetaKey, c.key)}, true
+		return nil, true, &jsonrpc.Error{Code: CodeKeyConflict,
+			Message: fmt.Sprintf("%s %q was already used with a different tool or arguments", MetaKey, c.key)}
 	}
 	switch rec.State {
 	case Done:
 		switch {
 		case isUnknown(rec.Result):
 			c.event("unknown")
-			return nil, c.unknown("was interrupted"), true
+			return nil, true, c.unknown("was interrupted")
 		case bytes.Equal(rec.Result, resultNotKept):
 			c.event("not-kept")
-			return nil, c.notKept(), true
+			return nil, true, c.notKept()
 		}
 		stored, err := decodeResult(rec.Result)
 		if err != nil {
-			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "stored result: " + err.Error()}, true
+			return nil, true, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "stored result: " + err.Error()}
 		}
 		c.event(StatusReplayed)
-		return c.withStatus(stored, StatusReplayed), nil, true
+		return c.withStatus(stored, StatusReplayed), true, nil
 	case InFlight:
 		wait := time.Until(c.deadline)
 		if wait <= 0 {
-			return nil, c.inProgress("another call with this key is still running"), true
+			return nil, true, c.inProgress("another call with this key is still running")
 		}
 		if err := c.waitFor(ctx, wait); err != nil {
-			return nil, err, true
+			return nil, true, err
 		}
-		return nil, nil, false
+		return nil, false, nil
 	case Lapsed:
 		// This starts an input-required flow over, one of whose later rounds
 		// vanished. Take that round over.
 		c.fp = rec.Fingerprint
-		return nil, nil, false
+		return nil, false, nil
 	}
-	return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "store returned an invalid state"}, true
+	return nil, true, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "store returned an invalid state"}
 }
 
 // The errors of a keyed call.
@@ -654,10 +653,9 @@ func (c *call) run(ctx context.Context, rec *Record, began time.Time) (mcp.Resul
 	defer cancelHandler(nil)
 	lease := renewal{c: c, ctx: ctx, token: rec.Token, held: began, cancel: cancelHandler}
 	lease.start()
-	stopRenewing := lease.stop
 	finished := false
 	defer func() {
-		stopRenewing()
+		lease.stop()
 		if !finished {
 			// The handler panicked, maybe after acting. Record that the
 			// outcome is unknown, then let the panic go on.
@@ -671,7 +669,7 @@ func (c *call) run(ctx context.Context, rec *Record, began time.Time) (mcp.Resul
 	if rec.TakenOver {
 		c.event("taken-over")
 		if c.effect == OneShot {
-			res, err, settled := c.settleVanished(hctx, rec, info, stopRenewing)
+			res, settled, err := c.settleVanished(hctx, rec, info, &lease)
 			if settled {
 				finished = true
 				return res, err
@@ -679,14 +677,14 @@ func (c *call) run(ctx context.Context, rec *Record, began time.Time) (mcp.Resul
 			renew = true
 		}
 	}
-	if err := c.ready(ctx, rec, renew, stopRenewing); err != nil {
+	if err := c.ready(ctx, rec, renew, &lease); err != nil {
 		finished = true
 		return nil, err
 	}
 
 	res, err := c.next(hctx, c.method, c.takeReq())
 	finished = true
-	stopRenewing()
+	lease.stop()
 	return c.conclude(ctx, rec, res, err, hctx.Err() != nil)
 }
 
@@ -756,11 +754,11 @@ func (c *call) conclude(ctx context.Context, rec *Record, res mcp.Result, err er
 
 // ready is the last look before the tool runs. It returns an error if the
 // caller is gone, and, if asked to renew the lease, if the key is no longer held.
-func (c *call) ready(ctx context.Context, rec *Record, renew bool, stopRenewing func()) error {
+func (c *call) ready(ctx context.Context, rec *Record, renew bool, lease *renewal) error {
 	if ctx.Err() != nil {
-		stopRenewing()
+		lease.stop()
 		if rec.TakenOver {
-			c.persist(ctx, func(ctx context.Context) error { return c.store.Extend(ctx, c.storeKey, rec.Token, 0) })
+			c.endLease(ctx, rec)
 			return c.inProgress("the caller gave up before it was clear what an earlier call with this key did")
 		}
 		c.release(ctx, rec)
@@ -775,7 +773,7 @@ func (c *call) ready(ctx context.Context, rec *Record, renew bool, stopRenewing 
 	if err == nil {
 		return nil
 	}
-	stopRenewing()
+	lease.stop()
 	const why = "could not hold on to the key until the call ran: "
 	if !rec.TakenOver && c.release(ctx, rec) == nil {
 		return c.notStarted(why + err.Error())
@@ -798,19 +796,19 @@ func (c *call) encode(res *mcp.CallToolResult, fence uint64) (data []byte, outco
 // settleVanished deals with a key taken over from a OneShot call that
 // vanished. It reports false if that call certainly did nothing, so that this
 // one has to run the tool.
-func (c *call) settleVanished(ctx context.Context, rec *Record, info CallInfo, stopRenewing func()) (res mcp.Result, err error, settled bool) {
+func (c *call) settleVanished(ctx context.Context, rec *Record, info CallInfo, lease *renewal) (res mcp.Result, settled bool, err error) {
 	if c.opts.Check == nil {
-		stopRenewing()
+		lease.stop()
 		c.finish(ctx, rec, unknownOutcome(rec.Vanished), "unknown")
-		return nil, c.unknown("was interrupted before it finished"), true
+		return nil, true, c.unknown("was interrupted before it finished")
 	}
 	v, err := c.opts.Check(ctx, c.req, info)
 	switch {
 	case err == nil && v.Finding == DidNotHappen:
 		c.event("checked-did-not-happen")
-		return nil, nil, false
+		return nil, false, nil
 	case err == nil && v.Finding == Happened:
-		stopRenewing()
+		lease.stop()
 		c.event("checked-happened")
 		data := resultNotKept
 		if v.Result != nil {
@@ -819,17 +817,17 @@ func (c *call) settleVanished(ctx context.Context, rec *Record, info CallInfo, s
 		// The call happened, whether or not the store can be told.
 		c.complete(ctx, rec.Token, data)
 		if v.Result == nil {
-			return nil, c.notKept(), true
+			return nil, true, c.notKept()
 		}
-		return c.withStatus(v.Result, StatusReplayed), nil, true
+		return c.withStatus(v.Result, StatusReplayed), true, nil
 	}
-	stopRenewing()
+	lease.stop()
 	c.interrupted(ctx, rec)
 	what := "was interrupted, and it is not clear yet whether it took effect"
 	if err != nil {
 		what += ": " + err.Error()
 	}
-	return nil, c.unsettled(what), true
+	return nil, true, c.unsettled(what)
 }
 
 // refused reports whether err says the call was turned down before its tool
@@ -885,11 +883,16 @@ var (
 // the key over.
 func (c *call) interrupted(ctx context.Context, rec *Record) error {
 	if !c.runsOnce() {
-		return c.settle("unknown", c.persist(ctx, func(ctx context.Context) error {
-			return c.store.Extend(ctx, c.storeKey, rec.Token, 0)
-		}))
+		return c.settle("unknown", c.endLease(ctx, rec))
 	}
 	return c.finish(ctx, rec, unknownOutcome(rec.Fence), "unknown")
+}
+
+// endLease lets the next call with the key take it over at once.
+func (c *call) endLease(ctx context.Context, rec *Record) error {
+	return c.persist(ctx, func(ctx context.Context) error {
+		return c.store.Extend(ctx, c.storeKey, rec.Token, 0)
+	})
 }
 
 // complete stores data under the key.

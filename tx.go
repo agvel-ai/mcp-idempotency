@@ -41,7 +41,7 @@ func (c *call) serveTx(ctx context.Context) (mcp.Result, error) {
 		case rec.State == Acquired:
 			return c.runTx(ctx, &rec, tx)
 		}
-		if res, err, answered := c.answer(ctx, &rec); answered {
+		if res, answered, err := c.answer(ctx, &rec); answered {
 			return res, err
 		}
 	}

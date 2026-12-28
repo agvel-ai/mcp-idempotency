@@ -32,7 +32,7 @@ const sqlite, pg, file = "./sqlitestore", "./postgresstore", "./filestore"
 
 var mutants = []mutant{
 	{"a vanished one-shot call is run again", "server.go",
-		"	if c.opts.Check == nil {\n		stopRenewing()", "	if c.opts.Check == nil {\n		return nil, nil, false\n	}\n	if c.opts.Check == nil {\n		stopRenewing()", ".", "EveryInterleaving"},
+		"	if c.opts.Check == nil {\n		lease.stop()", "	if c.opts.Check == nil {\n		return nil, false, nil\n	}\n	if c.opts.Check == nil {\n		lease.stop()", ".", "EveryInterleaving"},
 	{"a handler error frees the key", "server.go", "err != nil && !refused(err):", "false:", ".", "HandlerError|JSONRPCError"},
 	{"a stored result is not replayed but run again", "server.go", "if rec.State == Acquired {", "if rec.State == Acquired || rec.State == Done {", ".", "EveryInterleaving|Replay"},
 	{"a key can be used with other arguments", "server.go", "if !fingerprintMatches(rec.Fingerprint, c.fp) {", "if false {", ".", "KeyConflict"},
@@ -46,7 +46,7 @@ var mutants = []mutant{
 	{"a raised TTL makes old keys good again", "server.go", "if o.MaxKeyAge <= 0 || o.MaxKeyAge > o.TTL {", "if true {", ".", "OldKey"},
 	{"a second run that did nothing frees the key of the first", "server.go", "case rec.TakenOver && c.effect == Repeatable &&", "case false &&", ".", "PartialFailure|EveryInterleaving"},
 	{"a key is kept for a call that never ran", "server.go", "if !rec.TakenOver && c.release(ctx, rec) == nil {", "if false {", ".", "StoreFailsBefore|StallBefore"},
-	{"a flow that starts over waits for a vanished round", "server.go", "		c.fp = rec.Fingerprint\n		return nil, nil, false", "		return nil, c.inProgress(\"another call\"), true", ".", "InputFlow"},
+	{"a flow that starts over waits for a vanished round", "server.go", "		c.fp = rec.Fingerprint\n		return nil, false, nil", "		return nil, true, c.inProgress(\"another call\")", ".", "InputFlow"},
 	{"a released result is called executed", "server.go", "c.withStatus(ctr, StatusReleased)", "c.withStatus(ctr, StatusExecuted)", ".", "EveryInterleaving"},
 	{"a late call settles the outcome of another", "server.go", "return strconv.AppendUint(bytes.Clone(unknownPrefix), fence, 10)", "return strconv.AppendUint(bytes.Clone(unknownPrefix), 0, 10)", ".", "LateFinish"},
 	{"a late call does not settle its own outcome", "server.go", "errors.Is(err, ErrNotHolder) && c.runsOnce() && !isUnknown(data)", "false", ".", "LateFinish"},
