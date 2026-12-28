@@ -1,6 +1,9 @@
 ---
 name: mcp-idempotency
 description: Add github.com/agvel-ai/mcp-idempotency to a Go MCP server or client so a retried tool call does not act twice. Use when a server built on github.com/modelcontextprotocol/go-sdk has tools that pay, send or write, when retries after timeouts or lost responses cause duplicates, or when handling idempotency keys or OutcomeUnknownError.
+license: Apache-2.0
+metadata:
+  author: Ashwin Gopalsamy
 ---
 
 # Add mcp-idempotency

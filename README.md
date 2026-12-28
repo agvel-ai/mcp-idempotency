@@ -125,4 +125,7 @@ Method, raw results, and where other tools are faster:
 - [Contributing](CONTRIBUTING.md), [security](SECURITY.md), [changelog](CHANGELOG.md)
 
 Experimental. Tested on Go 1.26 and 1.27, PostgreSQL 14 and 18, and go-sdk v1.9.1.
-No licence has been chosen yet.
+
+Created by [Ashwin Gopalsamy](https://github.com/ashwingopalsamy) at
+[Agvel](https://agvel.org). Licensed under [Apache 2.0](LICENSE): whoever passes this code
+on, changed or not, has to keep the credit in [NOTICE](NOTICE).

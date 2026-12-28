@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this software or its measurements, please cite it as below."
+type: software
+title: "mcp-idempotency"
+authors:
+  - family-names: "Gopalsamy"
+    given-names: "Ashwin"
+    website: "https://ashwingopalsamy.in"
+    orcid: "https://orcid.org/0009-0007-2461-636X"
+license: Apache-2.0
+repository-code: "https://github.com/agvel-ai/mcp-idempotency"
+abstract: >-
+  Go middleware for the Model Context Protocol. An agent can retry a tool call, such as
+  a payment, and the server does not run it twice.
