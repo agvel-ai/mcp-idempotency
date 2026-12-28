@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	mathrand "math/rand/v2"
 	"regexp"
 	"strconv"
 	"strings"
@@ -40,12 +41,13 @@ import (
 // DefaultTable is the table used if [Options] names none.
 const DefaultTable = "mcp_idempotency_keys"
 
-// One call in sweepEvery deletes up to sweepLimit expired rows: more than are
-// added, but few enough that the first call after a long pause does not pay for
-// all of them.
+// One call in sweepEvery deletes the expired rows on sweepPages pages of the
+// table. An index on forget_at would find them faster, but then every call would
+// pay to keep it. 32 calls fill 16 pages at most, since PostgreSQL stores a large
+// result elsewhere, so the sweeps go round faster than the table grows.
 const (
 	sweepEvery = 32
-	sweepLimit = 100
+	sweepPages = 64
 )
 
 // Options configures [New].
@@ -60,7 +62,7 @@ type Options struct {
 type Store struct {
 	db    *sql.DB
 	table string        // quoted
-	calls atomic.Uint64 // counts towards sweepEvery
+	calls atomic.Uint64 // counts towards sweepEvery, and says which pages are next
 	// strict is set once it shows that transactions here are stricter than read
 	// committed unless they say otherwise. Statements then run in one that does,
 	// or they would fail whenever two calls overlap.
@@ -72,37 +74,40 @@ var _ idempotency.TxStore = (*Store)(nil)
 // New returns a store that uses the table [Schema] creates. It does not create
 // the table, and does not close db.
 func New(db *sql.DB, opts Options) (*Store, error) {
-	table, _, err := quote(opts.Table)
+	table, err := quote(opts.Table)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, table: table}, nil
+	s := &Store{db: db, table: table}
+	// Servers that never last long would otherwise all sweep the same pages.
+	s.calls.Store(mathrand.Uint64N(1<<32) * sweepEvery)
+	return s, nil
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,49}(\.[A-Za-z_][A-Za-z0-9_]{0,49})?$`)
 
-// quote returns the quoted table name and the quoted name of its index.
-func quote(name string) (table, index string, err error) {
+// quote returns the quoted table name.
+func quote(name string) (string, error) {
 	if name == "" {
 		name = DefaultTable
 	}
 	if !identifier.MatchString(name) {
-		return "", "", fmt.Errorf("postgresstore: %q is not a plain table name", name)
+		return "", fmt.Errorf("postgresstore: %q is not a plain table name", name)
 	}
-	parts := strings.Split(name, ".")
-	return `"` + strings.Join(parts, `"."`) + `"`, `"` + parts[len(parts)-1] + `_forget_at"`, nil
+	return `"` + strings.ReplaceAll(name, ".", `"."`) + `"`, nil
 }
 
-// Schema returns the statements that create the table and its index if they do
-// not exist, for a migration.
+// Schema returns the statement that creates the table if it does not exist, for a
+// migration.
 func Schema(opts Options) (string, error) {
-	table, index, err := quote(opts.Table)
+	table, err := quote(opts.Table)
 	if err != nil {
 		return "", err
 	}
 	// The key is bytea because it holds bytes a client chose, and text cannot
 	// hold a zero byte. Every claim inserts a new row, whose identity number is
-	// the fence.
+	// the fence. Each row is updated once or more, and with room on its page and
+	// no index on what changes, that costs no index write.
 	return `CREATE TABLE IF NOT EXISTS ` + table + ` (
 	key         bytea       PRIMARY KEY,
 	fence       bigint      GENERATED ALWAYS AS IDENTITY,
@@ -112,8 +117,7 @@ func Schema(opts Options) (string, error) {
 	until       timestamptz NOT NULL, -- lease end while held, replay end once done
 	forget_at   timestamptz NOT NULL, -- when the row may be deleted
 	result      bytea
-);
-CREATE INDEX IF NOT EXISTS ` + index + ` ON ` + table + ` (forget_at);
+) WITH (fillfactor = 70);
 `, nil
 }
 
@@ -256,15 +260,21 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint, token s
 	return rec, err
 }
 
-// sweep deletes some expired rows, if it is this call's turn. Rows that others
-// are looking at can wait.
+// sweep deletes expired rows if it is this call's turn, but none that others are
+// looking at.
 func (s *Store) sweep(ctx context.Context, db execer) error {
-	if s.calls.Add(1)%sweepEvery != 1 {
+	n := s.calls.Add(1)
+	if n%sweepEvery != 1 {
 		return nil
 	}
-	_, err := db.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key IN (
-		SELECT key FROM `+s.table+` WHERE forget_at <= clock_timestamp() AND until <= clock_timestamp()
-		LIMIT $1 FOR UPDATE SKIP LOCKED)`, sweepLimit)
+	_, err := db.ExecContext(ctx, `WITH pages AS MATERIALIZED (
+			SELECT $1::bigint % (pg_relation_size($2::text::regclass) / current_setting('block_size')::bigint / $3::bigint + 1) * $3::bigint AS first
+		)
+		DELETE FROM `+s.table+` WHERE ctid = ANY (ARRAY(
+			SELECT ctid FROM `+s.table+`
+			WHERE ctid >= (SELECT format('(%s,0)', first) FROM pages)::tid AND ctid < (SELECT format('(%s,0)', first + $3::bigint) FROM pages)::tid
+				AND forget_at <= clock_timestamp() AND until <= clock_timestamp()
+			FOR UPDATE SKIP LOCKED))`, int64(n/sweepEvery), s.table, sweepPages)
 	return err
 }
 

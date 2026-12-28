@@ -90,12 +90,13 @@ var mutants = []mutant{
 	{"postgres: a quick claim ignores a running transaction", "postgresstore/postgresstore.go", "WHERE pg_try_advisory_xact_lock($6)", "WHERE $6::bigint IS NOT NULL", pg, "TestTxStore"},
 	{"postgres: a lapsed hold looks live", "postgresstore/postgresstore.go", "AND (done OR until > clock_timestamp())", "AND (done OR true)", pg, "TestStore"},
 	{"postgres: a claim that arrives late holds the key", "postgresstore/postgresstore.go", "		if r.State != idempotency.Free {", "		if true {", pg, "LateClaim"},
-	{"postgres: a sweep lets a late claim through", "postgresstore/postgresstore.go", "WHERE forget_at <= clock_timestamp() AND until <= clock_timestamp()", "WHERE forget_at <= clock_timestamp()", pg, "LateClaim"},
+	{"postgres: a sweep lets a late claim through", "postgresstore/postgresstore.go", "AND forget_at <= clock_timestamp() AND until <= clock_timestamp()", "AND forget_at <= clock_timestamp()", pg, "LateClaim"},
 	{"postgres: a bad connection means that nothing was sent", "postgresstore/postgresstore.go", "case err != nil && !refused(err):", "case err != nil && !refused(err) && !errors.Is(err, driver.ErrBadConn):", pg, "BadConnection"},
 	{"postgres: a refused claim is looked for", "postgresstore/postgresstore.go", "	return state != \"\"", "	return false", pg, "Refused"},
 	{"postgres: a strict default is not noticed", "postgresstore/postgresstore.go", "		s.strict.Store(true)\n", "", pg, "Strict"},
 	{"postgres: a resolve overwrites whatever is there", "postgresstore/postgresstore.go", "AND result IS NOT DISTINCT FROM $4", "AND $4::bytea IS NOT DISTINCT FROM $4", pg, "TestStore"},
-	{"postgres: expired rows pile up", "postgresstore/postgresstore.go", "	if s.calls.Add(1)%sweepEvery != 1 {", "	if true {", pg, "Swept"},
+	{"postgres: expired rows pile up", "postgresstore/postgresstore.go", "	if n%sweepEvery != 1 {", "	if true {", pg, "Swept"},
+	{"postgres: only the first pages are swept", "postgresstore/postgresstore.go", "int64(n/sweepEvery), s.table", "0, s.table", pg, "Swept"},
 }
 
 func main() {

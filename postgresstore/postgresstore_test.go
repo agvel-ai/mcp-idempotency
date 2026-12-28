@@ -579,47 +579,82 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 	db := openDB(t)
 	s, table := newStore(t, db)
 	ctx := t.Context()
-	if _, err := db.Exec(`INSERT INTO ` + table + ` (key, fingerprint, token, until, forget_at)
-		SELECT convert_to('old' || n, 'UTF8'), 'fp', 'token', now() - interval '1 hour', now() - interval '1 hour'
-		FROM generate_series(1, 250) AS n`); err != nil {
-		t.Fatal(err)
+	const rows = 20_000
+	add := func(n int) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO `+table+` (key, fingerprint, token, until, forget_at)
+			SELECT convert_to('old' || n, 'UTF8'), 'fp', 'token', now() - interval '1 hour', now() - interval '1 hour'
+			FROM generate_series(1, $1::int) AS n`, n); err != nil {
+			t.Fatal(err)
+		}
 	}
 	left := func() (n int) {
+		t.Helper()
 		if err := db.QueryRow(`SELECT count(*) FROM ` + table + ` WHERE key LIKE 'old%'`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
-	// The first call of a server sweeps, for servers that never see many.
-	r, err := s.Acquire(ctx, "a", "fp", time.Minute, time.Hour)
+	add(rows)
+	if _, err := db.Exec(`INSERT INTO ` + table + ` (key, fingerprint, token, until, forget_at) VALUES
+		('kept', 'fp', 'token', now(), now() + interval '1 hour'), ('barred', 'fp', 'token', now() + interval '1 hour', now())`); err != nil {
+		t.Fatal(err)
+	}
+	var pages, perPage int
+	if err := db.QueryRow(`SELECT pg_relation_size($1::text::regclass) / current_setting('block_size')::int, max(n)
+		FROM (SELECT count(*) AS n FROM `+table+` GROUP BY (ctid::text::point)[0]) AS p`, table).Scan(&pages, &perPage); err != nil {
+		t.Fatal(err)
+	}
+	if pages < 3*64 {
+		t.Fatalf("%d pages are too few for this test", pages)
+	}
+
+	// Each sweep takes its part, and none more than that.
+	n := rows
+	for range pages/64 + 1 {
+		for i := range 32 {
+			r, err := s.Acquire(ctx, "a", "fp", time.Minute, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Release(ctx, "a", r.Token); err != nil {
+				t.Fatal(err)
+			}
+			now := left()
+			if i > 0 && now != n {
+				t.Fatalf("call %d deleted %d rows", i, n-now)
+			}
+			if n-now > 64*perPage {
+				t.Fatalf("a call deleted %d rows, with %d on a page", n-now, perPage)
+			}
+			n = now
+		}
+	}
+	if n != 0 {
+		t.Errorf("%d expired rows after going round once", n)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM ` + table + ` WHERE key IN ('kept', 'barred')`).Scan(&n); err != nil || n != 2 {
+		t.Errorf("%d rows left that had to stay, want 2 (%v)", n, err)
+	}
+
+	// A server that never sees many calls, and one that has only transactions.
+	add(100)
+	if _, err := db.Exec(`VACUUM FULL ` + table); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := postgresstore.New(db, postgresstore.Options{Table: table})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := left(); n != 150 {
-		t.Fatalf("%d expired rows after the first call, want 150", n)
+	_, tx, err := s2.Begin(ctx, "tx", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for range 32 {
-		if err := s.Release(ctx, "a", r.Token); err != nil {
-			t.Fatal(err)
-		}
-		if r, err = s.Acquire(ctx, "a", "fp", time.Minute, time.Hour); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if n := left(); n != 50 {
-		t.Fatalf("%d expired rows after 33 calls, want 50", n)
-	}
-	for i := range 32 { // a transaction sweeps too
-		_, tx, err := s.Begin(ctx, fmt.Sprint("tx", i), "fp", time.Minute, time.Hour)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
-			t.Fatal(err)
-		}
+	if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
+		t.Fatal(err)
 	}
 	if n := left(); n != 0 {
-		t.Fatalf("%d expired rows after 65 calls, want none", n)
+		t.Errorf("%d expired rows after a server's first call", n)
 	}
 }
 
@@ -635,7 +670,7 @@ func TestTableNames(t *testing.T) {
 		if _, err := postgresstore.New(nil, postgresstore.Options{Table: name}); (err == nil) != ok {
 			t.Errorf("New(%q): %v", name, err)
 		}
-		if name == "app.keys" && !strings.Contains(schema, `"keys_forget_at" ON "app"."keys"`) {
+		if name == "app.keys" && !strings.Contains(schema, `EXISTS "app"."keys" (`) {
 			t.Errorf("schema:\n%s", schema)
 		}
 	}
