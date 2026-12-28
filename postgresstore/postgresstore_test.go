@@ -211,6 +211,7 @@ func TestHoldersNeverOverlap(t *testing.T) {
 		defer mu.Unlock()
 		held[key] = false
 	}
+	work := func() { time.Sleep(200 * time.Microsecond) }
 	var wg sync.WaitGroup
 	var claims atomic.Int64
 	for w := range 16 {
@@ -226,6 +227,7 @@ func TestHoldersNeverOverlap(t *testing.T) {
 					if r.State == idempotency.Acquired {
 						claims.Add(1)
 						take(key, r)
+						work()
 						drop(key)
 						if i%2 == 0 {
 							err = tx.Commit(ctx, []byte(`{}`))
@@ -246,6 +248,7 @@ func TestHoldersNeverOverlap(t *testing.T) {
 				if r.State == idempotency.Acquired {
 					claims.Add(1)
 					take(key, r)
+					work()
 					drop(key)
 					if i%2 == 0 {
 						err = s.Complete(ctx, key, r.Token, []byte(`{}`), time.Millisecond)
@@ -312,6 +315,27 @@ func acquired(t *testing.T, s *postgresstore.Store, key string) idempotency.Reco
 
 // When the database refuses a claim there is nothing to find out, so the error
 // comes at once.
+// A driver may call a connection bad before or after it has sent the claim.
+func TestBadConnection(t *testing.T) {
+	db, lossy := openLossy(t)
+	s, _ := newStore(t, db)
+	ctx := t.Context()
+	for name, bad := range map[string]*atomic.Bool{"sent": &lossy.badSent, "unsent": &lossy.badUnsent} {
+		bad.Store(true)
+		r, err := s.Acquire(ctx, name, "fp", time.Minute, time.Hour)
+		if err != nil || r.State != idempotency.Acquired || r.Token == "" || r.Fence == 0 || r.Now.IsZero() || bad.Load() {
+			t.Fatalf("%s: %+v, %v", name, r, err)
+		}
+		if err := s.Complete(ctx, name, r.Token, []byte(`{}`), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		bad.Store(true)
+		if r, err := s.Acquire(ctx, name, "fp", time.Minute, time.Hour); err != nil || r.State != idempotency.Done || bad.Load() {
+			t.Fatalf("%s, again: %+v, %v", name, r, err)
+		}
+	}
+}
+
 func TestRefusedClaimFailsAtOnce(t *testing.T) {
 	db := openDB(t)
 	s, err := postgresstore.New(db, postgresstore.Options{Table: "no_such_table"})
@@ -339,7 +363,7 @@ func TestStrictDefaultIsolation(t *testing.T) {
 	db := stdlib.OpenDB(*cfg)
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(8)
-	s, _ := newStore(t, db)
+	s, table := newStore(t, db)
 	for i := range 30 {
 		var wg sync.WaitGroup
 		var won atomic.Int64
@@ -359,6 +383,30 @@ func TestStrictDefaultIsolation(t *testing.T) {
 			t.Fatalf("%d winners", won.Load())
 		}
 	}
+
+	// Calls that have nothing to do with each other do not fail each other, not
+	// even while old rows are swept.
+	if _, err := db.Exec(`INSERT INTO "` + table + `" (key, fingerprint, token, until, forget_at)
+		SELECT convert_to('old ' || i, 'UTF8'), '', '', now() - interval '1 hour', now() - interval '1 hour' FROM generate_series(1, 5000) i`); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 100 {
+				key := fmt.Sprintf("own %d %d", w, i)
+				r, err := s.Acquire(t.Context(), key, "fp", time.Minute, time.Hour)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := s.Complete(t.Context(), key, r.Token, []byte(`{}`), time.Hour); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // The server commits, but its answer never comes. The store finds out that it
@@ -411,6 +459,8 @@ func TestLostAnswerToCommit(t *testing.T) {
 type lossyConnector struct {
 	driver.Connector
 	trips     atomic.Int64
+	badSent   atomic.Bool  // the same, but report driver.ErrBadConn, as lib/pq does
+	badUnsent atomic.Bool  // report driver.ErrBadConn without running the next such claim
 	loseClaim atomic.Bool  // lose the answer to the next claim in one statement
 	lose      atomic.Bool  // lose the answer to the next commit
 	outage    atomic.Int64 // then fail to begin this many transactions
@@ -492,6 +542,13 @@ func (c lossyConn) QueryContext(ctx context.Context, query string, args []driver
 			return nil, err
 		}
 		return nil, errors.New("connection lost")
+	case c.c.badSent.CompareAndSwap(true, false):
+		if err := run(ctx, c.Conn); err != nil {
+			return nil, err
+		}
+		return nil, driver.ErrBadConn
+	case c.c.badUnsent.CompareAndSwap(true, false):
+		return nil, driver.ErrBadConn
 	}
 	return c.Conn.QueryContext(ctx, query, args)
 }

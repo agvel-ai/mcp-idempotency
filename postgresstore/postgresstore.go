@@ -61,6 +61,10 @@ type Store struct {
 	db    *sql.DB
 	table string        // quoted
 	calls atomic.Uint64 // counts towards sweepEvery
+	// strict is set once it shows that transactions here are stricter than read
+	// committed unless they say otherwise. Statements then run in one that does,
+	// or they would fail whenever two calls overlap.
+	strict atomic.Bool
 }
 
 var _ idempotency.TxStore = (*Store)(nil)
@@ -174,10 +178,11 @@ func (s *Store) peek(ctx context.Context, q querier, key, suffix string) (r row,
 // cases, which are for claim. stall, unless empty, becomes the transaction's
 // idle_in_transaction_session_timeout if the key is taken.
 //
-// Like claim, it inserts only under the key's lock.
+// Like claim, it inserts only under the key's lock. It needs read committed.
 func (s *Store) quick(ctx context.Context, q querier, key, fingerprint, token string, lease, keep time.Duration, stall string) (rec idempotency.Record, ok bool, err error) {
 	var took, done bool
 	var set sql.NullString
+	var isolation string
 	err = q.QueryRowContext(ctx, `WITH took AS (
 			INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
 			SELECT $1::bytea, $2::text, $3::text, `+after("$4")+`, `+after("$5")+`
@@ -185,16 +190,19 @@ func (s *Store) quick(ctx context.Context, q querier, key, fingerprint, token st
 			ON CONFLICT (key) DO NOTHING
 			RETURNING fence, fingerprint
 		)
-		SELECT true, false, fence, fingerprint, NULL::bytea, clock_timestamp(),
+		SELECT true, false, fence, fingerprint, NULL::bytea, clock_timestamp(), current_setting('transaction_isolation'),
 			CASE WHEN $7::text <> '' THEN set_config('idle_in_transaction_session_timeout', $7::text, true) END
 		FROM took
 		UNION ALL
-		SELECT false, done, fence, fingerprint, result, clock_timestamp(), NULL
+		SELECT false, done, fence, fingerprint, result, clock_timestamp(), current_setting('transaction_isolation'), NULL
 		FROM `+s.table+`
 		WHERE key = $1::bytea AND forget_at > clock_timestamp() AND (done OR until > clock_timestamp())
 			AND NOT EXISTS (SELECT FROM took)`,
 		[]byte(key), fingerprint, token, micros(lease), micros(lease)+micros(keep), s.lockID(key), stall).
-		Scan(&took, &done, &rec.Fence, &rec.Fingerprint, &rec.Result, &rec.Now, &set)
+		Scan(&took, &done, &rec.Fence, &rec.Fingerprint, &rec.Result, &rec.Now, &isolation, &set)
+	if err == nil && isolation != "read committed" || sqlState(err) == serializationFailure {
+		s.strict.Store(true)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return idempotency.Record{}, false, nil
@@ -269,29 +277,31 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 	return rec, nil
 }
 
-func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (idempotency.Record, error) {
-	if err := s.sweep(ctx, s.db); err != nil {
-		return idempotency.Record{}, err
+func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (rec idempotency.Record, err error) {
+	if err := s.sweep(ctx, auto{s}); err != nil && sqlState(err) != serializationFailure {
+		return rec, err
 	}
 	token := rand.Text()
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return idempotency.Record{}, err
-	}
-	rec, ok, err := s.quick(ctx, conn, key, fingerprint, token, lease, keep, "")
-	conn.Close()
-	switch {
-	case ok:
-		return rec, nil
-	case err != nil && !undone(err):
-		return s.lostClaim(ctx, key, fingerprint, token, err)
+	if !s.strict.Load() {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return rec, err
+		}
+		rec, ok, err := s.quick(ctx, conn, key, fingerprint, token, lease, keep, "")
+		conn.Close()
+		switch {
+		case ok:
+			return rec, nil
+		case err != nil && !refused(err):
+			return s.lostClaim(ctx, key, fingerprint, token, lease, keep, err)
+		}
 	}
 	err = s.within(ctx, func(tx *sql.Tx) error {
 		rec, err = s.claim(ctx, tx, key, fingerprint, token, lease, keep)
 		return err
 	})
 	if err != nil && rec.State == idempotency.Acquired {
-		held, err := s.lostClaim(ctx, key, fingerprint, token, err)
+		held, err := s.lostClaim(ctx, key, fingerprint, token, lease, keep, err)
 		if err != nil {
 			return idempotency.Record{}, err
 		}
@@ -301,19 +311,25 @@ func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, kee
 	return rec, err
 }
 
-// undone reports whether err proves that a statement run on its own changed
-// nothing: the driver never sent it, or the database refused it. An error that
-// may also come after the commit, when the session is cut off, proves nothing.
-func undone(err error) bool {
-	if errors.Is(err, driver.ErrBadConn) {
-		return true
+const serializationFailure = "40001"
+
+// sqlState returns the database's code for err, or "". Drivers for PostgreSQL
+// agree on the method.
+func sqlState(err error) string {
+	if e, ok := errors.AsType[interface {
+		error
+		SQLState() string
+	}](err); ok {
+		return e.SQLState()
 	}
-	// Drivers for PostgreSQL agree on this method.
-	var e interface{ SQLState() string }
-	if !errors.As(err, &e) {
-		return false
-	}
-	state := e.SQLState()
+	return ""
+}
+
+// refused reports whether err proves that a statement run on its own changed
+// nothing, because the database turned it down. An error that may also come after
+// the commit, when the session is cut off, proves nothing.
+func refused(err error) bool {
+	state := sqlState(err)
 	for _, cut := range []string{"08", "40003", "57P", "58", "XX"} {
 		if strings.HasPrefix(state, cut) {
 			return false
@@ -332,19 +348,30 @@ const settleTimeout = 5 * time.Second
 // If not, it may still be on its way to the database. An expired row then keeps
 // it from taking the key for a call that has given up: a claim in one statement
 // does not touch a key that has a row.
-func (s *Store) lostClaim(ctx context.Context, key, fingerprint, token string, cause error) (idempotency.Record, error) {
+//
+// After [driver.ErrBadConn] it claims the key instead of giving up. Most often the
+// connection had died before the claim was sent, but not every driver says
+// so only then.
+func (s *Store) lostClaim(ctx context.Context, key, fingerprint, token string, lease, keep time.Duration, cause error) (idempotency.Record, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 	var rec idempotency.Record
-	look := func(tx *sql.Tx, r row) error {
+	known := false
+	look := func(tx *sql.Tx, r row) (err error) {
 		if r.token == token {
 			rec = idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: token, Fence: r.Fence}
+			known = true
 			return tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&rec.Now)
+		}
+		if errors.Is(cause, driver.ErrBadConn) {
+			rec, err = s.claim(ctx, tx, key, fingerprint, token, lease, keep)
+			known = err == nil
+			return err
 		}
 		if r.State != idempotency.Free {
 			return nil
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
+		_, err = tx.ExecContext(ctx, `INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
 			VALUES ($1, $2, $3, `+after("$4")+`, clock_timestamp())
 			ON CONFLICT (key) DO UPDATE SET until = excluded.until`, []byte(key), fingerprint, token, micros(time.Minute))
 		return err
@@ -358,7 +385,7 @@ func (s *Store) lostClaim(ctx context.Context, key, fingerprint, token string, c
 	switch {
 	case err != nil:
 		return idempotency.Record{}, fmt.Errorf("%w; finding out if the key is held: %w", cause, err)
-	case rec.State != idempotency.Acquired:
+	case !known:
 		return idempotency.Record{}, cause
 	}
 	return rec, nil
@@ -443,6 +470,20 @@ type execer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
+// auto runs each statement as a transaction of its own.
+type auto struct{ s *Store }
+
+func (a auto) ExecContext(ctx context.Context, query string, args ...any) (res sql.Result, err error) {
+	if !a.s.strict.Load() {
+		return a.s.db.ExecContext(ctx, query, args...)
+	}
+	err = a.s.within(ctx, func(tx *sql.Tx) error {
+		res, err = tx.ExecContext(ctx, query, args...)
+		return err
+	})
+	return res, err
+}
+
 // complete stores the result. Storing it again is no error: the answer to the
 // first try may have been lost.
 func (s *Store) complete(ctx context.Context, db execer, key, token string, result []byte, ttl time.Duration) error {
@@ -464,18 +505,18 @@ func one(res sql.Result, err error) error {
 
 // Extend implements [idempotency.Store].
 func (s *Store) Extend(ctx context.Context, key, token string, lease time.Duration) error {
-	return wrap("extend", one(s.db.ExecContext(ctx, `UPDATE `+s.table+` SET until = t.t, forget_at = forget_at + (t.t - until)
+	return wrap("extend", one(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET until = t.t, forget_at = forget_at + (t.t - until)
 		FROM (SELECT `+after("$3")+` AS t) AS t WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token, micros(lease))))
 }
 
 // Complete implements [idempotency.Store].
 func (s *Store) Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error {
-	return wrap("complete", s.complete(ctx, s.db, key, token, result, ttl))
+	return wrap("complete", s.complete(ctx, auto{s}, key, token, result, ttl))
 }
 
 // Release implements [idempotency.Store].
 func (s *Store) Release(ctx context.Context, key, token string) error {
-	return wrap("release", one(s.db.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token)))
+	return wrap("release", one(auto{s}.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key = $1 AND token = $2 AND NOT done`, []byte(key), token)))
 }
 
 // Lookup implements [idempotency.Store].
@@ -511,8 +552,8 @@ func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record,
 		AND result IS NOT DISTINCT FROM $4 AND forget_at > clock_timestamp()`
 	args := []any{[]byte(key), int64(old.Fence), old.State == idempotency.Done, old.Result}
 	if result == nil {
-		return wrap("resolve", one(s.db.ExecContext(ctx, `DELETE FROM `+s.table+where, args...)))
+		return wrap("resolve", one(auto{s}.ExecContext(ctx, `DELETE FROM `+s.table+where, args...)))
 	}
-	return wrap("resolve", one(s.db.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $5, until = forget_at`+where,
+	return wrap("resolve", one(auto{s}.ExecContext(ctx, `UPDATE `+s.table+` SET done = true, result = $5, until = forget_at`+where,
 		append(args, result)...)))
 }
