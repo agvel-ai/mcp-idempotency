@@ -5,8 +5,8 @@
 //	go run ./cmd/rivalbench -seeds 5 -n 200
 //
 // The rivals are not run: each is a small Go model of the policy read from
-// its source at a pinned commit (see servers.go and clients.go). Times are
-// scaled 1:100.
+// its source at a pinned commit (see the file named after each rival, and
+// clients.go). Times are scaled 1:100.
 package main
 
 import (
