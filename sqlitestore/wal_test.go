@@ -1,0 +1,297 @@
+package sqlitestore_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ashwingopalsamy/mcp-idempotency"
+)
+
+// Whatever a caller has been told must still be so after a power cut, which
+// leaves only what was synced.
+func TestPowerCut(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.db")
+	s := open(t, path)
+	if _, err := s.DB().Exec(`CREATE TABLE effects (key TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	// Few enough commits follow that SQLite does not copy any to the database.
+	database, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk atomic.Pointer[[]byte] // the log as last synced
+	s.SetSync(func(path string) error {
+		log, err := os.ReadFile(path)
+		time.Sleep(2 * time.Millisecond)
+		disk.Store(&log)
+		return err
+	})
+
+	type fact struct {
+		state  idempotency.State
+		effect bool
+	}
+	var mu sync.Mutex
+	told := map[string]fact{}
+	tell := func(key string, f fact) {
+		mu.Lock()
+		defer mu.Unlock()
+		told[key] = f
+	}
+	// change is for an operation that ends one state: until it returns, both the
+	// old and the new one are right.
+	change := func(key string) {
+		mu.Lock()
+		defer mu.Unlock()
+		delete(told, key)
+	}
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 8 {
+				key := fmt.Sprint(w, "-", i)
+				if i%4 == 3 {
+					_, tx, err := s.Begin(ctx, key, "fp", time.Minute, time.Hour)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if _, err := tx.SQL().Exec(`INSERT INTO effects VALUES (?)`, key); err != nil {
+						t.Error(err)
+					}
+					if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
+						t.Error(err)
+					}
+					tell(key, fact{idempotency.Done, true})
+					continue
+				}
+				r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				tell(key, fact{state: idempotency.InFlight})
+				switch i % 4 {
+				case 0:
+					change(key)
+					err = s.Complete(ctx, key, r.Token, []byte(`{}`), time.Hour)
+					tell(key, fact{state: idempotency.Done})
+				case 1:
+					change(key)
+					err = s.Release(ctx, key, r.Token)
+					tell(key, fact{state: idempotency.Free})
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	over := make(chan struct{})
+	go func() { wg.Wait(); close(over) }()
+
+	checked := 0
+	for running := true; running; {
+		select {
+		case <-over:
+			running = false
+		case <-time.After(5 * time.Millisecond):
+		}
+		mu.Lock()
+		facts := maps.Clone(told)
+		mu.Unlock()
+		log := disk.Load()
+		if log == nil {
+			continue
+		}
+		after := filepath.Join(t.TempDir(), "keys.db")
+		if err := errors.Join(os.WriteFile(after, database, 0o600), os.WriteFile(after+"-wal", *log, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		restarted := open(t, after)
+		for key, f := range facts {
+			checked++
+			r, err := restarted.Lookup(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var effects int
+			if err := restarted.DB().QueryRow(`SELECT count(*) FROM effects WHERE key = ?`, key).Scan(&effects); err != nil {
+				t.Fatal(err)
+			}
+			if r.State != f.state && f.state != idempotency.InFlight || r.State == idempotency.Free && f.state != idempotency.Free || (effects == 1) != f.effect {
+				t.Errorf("%s: %v with %d effects after the power cut, but a caller was told %+v", key, r.State, effects, f)
+			}
+		}
+		restarted.Close()
+	}
+	if checked < 100 {
+		t.Errorf("only %d facts checked", checked)
+	}
+}
+
+// While one sync runs, everyone else can commit, and one more serves them all.
+func TestCallsShareSyncs(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
+	var syncs atomic.Int64
+	s.SetSync(func(string) error { syncs.Add(1); time.Sleep(10 * time.Millisecond); return nil })
+	const callers, calls = 16, 10
+	var wg sync.WaitGroup
+	for w := range callers {
+		wg.Go(func() {
+			for i := range calls {
+				key := fmt.Sprint(w, "-", i)
+				r, err := s.Acquire(t.Context(), key, "fp", time.Minute, time.Hour)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := s.Complete(t.Context(), key, r.Token, []byte(`{}`), time.Hour); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := syncs.Load(); n > 2*callers*calls/3 {
+		t.Errorf("%d syncs for %d commits", n, 2*callers*calls)
+	}
+}
+
+// Another process may see that a call is done before that is on disk. It must not
+// say so any earlier, or a power cut could take it back.
+func TestDoneIsSyncedBeforeAnyoneIsTold(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.db")
+	a, b := open(t, path), open(t, path)
+	ctx := t.Context()
+	r, err := a.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed, diskIsBack := make(chan struct{}), make(chan struct{})
+	a.SetSync(func(string) error { close(committed); <-diskIsBack; return nil })
+	var syncs atomic.Int64
+	b.SetSync(func(string) error { syncs.Add(1); return nil })
+	completed := make(chan error)
+	go func() { completed <- a.Complete(ctx, "k", r.Token, []byte(`{}`), time.Hour) }()
+	<-committed
+	for name, look := range map[string]func() (idempotency.Record, error){
+		"Acquire": func() (idempotency.Record, error) { return b.Acquire(ctx, "k", "fp", time.Minute, time.Hour) },
+		"Lookup":  func() (idempotency.Record, error) { return b.Lookup(ctx, "k") },
+	} {
+		before := syncs.Load()
+		// One after another, so that each connection b looks with is used.
+		for range 12 {
+			if r, err := look(); err != nil || r.State != idempotency.Done {
+				t.Fatalf("%s: %+v, %v", name, r, err)
+			}
+		}
+		n := syncs.Load() - before
+		if name == "Acquire" && before == 0 && n == 0 || n > 4 {
+			t.Errorf("%s: %d syncs", name, n)
+		}
+	}
+	if syncs.Load() == 0 {
+		t.Error("nothing was synced")
+	}
+	close(diskIsBack)
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// After a failed sync the system may have dropped the data, and a later sync
+// would not say so.
+func TestFailedSyncIsFinal(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
+	ctx := t.Context()
+	r, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tx, err := s.Begin(ctx, "tx", "fp", time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("I/O error")
+	fail := true
+	s.SetSync(func(string) error {
+		if fail {
+			return failure
+		}
+		return nil
+	})
+	if err := tx.Commit(ctx, []byte(`{}`)); !errors.Is(err, failure) || errors.Is(err, idempotency.ErrRolledBack) {
+		t.Errorf("Commit: %v", err)
+	}
+	fail = false
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{}`), time.Hour); !errors.Is(err, failure) {
+		t.Errorf("Complete: %v", err)
+	}
+	if _, err := s.Acquire(ctx, "new", "fp", time.Minute, time.Hour); !errors.Is(err, failure) {
+		t.Errorf("Acquire: %v", err)
+	}
+	if r, err := s.Acquire(ctx, "tx", "fp", time.Minute, time.Hour); !errors.Is(err, failure) {
+		t.Errorf("Acquire of a call that may not last: %+v, %v", r, err)
+	}
+}
+
+func TestExpiredRowsAreSwept(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
+	ctx := t.Context()
+	if _, err := s.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
+		INSERT INTO idempotency_keys (key, fingerprint, token, until, forget_at) SELECT CAST('old' || i AS BLOB), 'fp', '', 1, 1 FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 33 {
+		if _, err := s.Acquire(ctx, fmt.Sprint(i), "fp", time.Minute, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		var left int
+		if err := s.DB().QueryRow(`SELECT count(*) FROM idempotency_keys WHERE until = 1`).Scan(&left); err != nil {
+			t.Fatal(err)
+		}
+		if want := 50 * (1 - i/32); left != want {
+			t.Fatalf("%d expired rows after %d calls, want %d", left, i+1, want)
+		}
+	}
+}
+
+func TestClosedStoreFails(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
+	s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour); err == nil || ctx.Err() != nil {
+		t.Errorf("Acquire: %v", err)
+	}
+	s.Close()
+}
+
+func BenchmarkStoreParallel(b *testing.B) {
+	s := open(b, filepath.Join(b.TempDir(), "keys.db"))
+	var n atomic.Int64
+	b.SetParallelism(2)
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			key := fmt.Sprint("k", n.Add(1))
+			r, err := s.Acquire(b.Context(), key, "fp", time.Minute, time.Hour)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := s.Complete(b.Context(), key, r.Token, []byte(`{}`), time.Hour); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

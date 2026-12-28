@@ -51,25 +51,42 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 CREATE INDEX IF NOT EXISTS idempotency_keys_forget_at ON idempotency_keys (forget_at);`
 
-// sweepLimit bounds how many expired rows one Acquire deletes, so the first
-// call after a long pause does not pay for all of them.
-const sweepLimit = 100
+// One claim in sweepEvery deletes up to sweepLimit expired rows, so the first call
+// after a long pause does not pay for all of them.
+const (
+	sweepEvery = 32
+	sweepLimit = 100
+)
 
 // busyTimeout is how long to wait for another process to let go of the file.
 const busyTimeout = 5 * time.Second
 
+// The statements of an ordinary call, which are prepared once.
+const (
+	peekSQL     = `SELECT fence, fingerprint, done, until, result FROM idempotency_keys WHERE key = ? AND forget_at > ?`
+	insertSQL   = `INSERT INTO idempotency_keys (key, fingerprint, token, until, forget_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`
+	deleteSQL   = `DELETE FROM idempotency_keys WHERE key = ?`
+	sweepSQL    = `DELETE FROM idempotency_keys WHERE fence IN (SELECT fence FROM idempotency_keys WHERE forget_at <= ? LIMIT ?)`
+	extendSQL   = `UPDATE idempotency_keys SET until = ?, forget_at = forget_at + ? - until WHERE key = ? AND token = ? AND done = 0`
+	completeSQL = `UPDATE idempotency_keys SET done = 1, result = ?, until = ?, forget_at = ? WHERE key = ? AND token = ? AND done = 0`
+	releaseSQL  = `DELETE FROM idempotency_keys WHERE key = ? AND token = ? AND done = 0`
+)
+
 // Store is an [idempotency.Store] in a SQLite file. Create one with [Open].
 type Store struct {
-	db *sql.DB
-	// read is for lookups, which in WAL mode do not wait for the writer.
-	read *sql.DB
+	db    *sql.DB
+	stmts map[string]*sql.Stmt // of db
+	read  *readers
+	log   *wal
+	calls atomic.Uint64 // counts towards sweepEvery
 }
 
 var _ idempotency.TxStore = (*Store)(nil)
 
 // Open opens the store at path, creating the file, readable only by its
 // owner, if it does not exist. Every commit is synced to disk before a call
-// runs or its result is returned.
+// runs or its result is returned. A program that reads the file by itself may see
+// a commit a moment earlier.
 func Open(path string) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -101,13 +118,37 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("sqlitestore: open %s: %w", path, err)
 	}
+	s := &Store{db: db, stmts: map[string]*sql.Stmt{}}
+	if err := s.prepare(abs); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlitestore: open %s: %w", path, err)
+	}
+	return s, nil
+}
+
+func (s *Store) prepare(abs string) error {
+	for _, query := range []string{peekSQL, insertSQL, deleteSQL, sweepSQL, extendSQL, completeSQL, releaseSQL} {
+		stmt, err := s.db.Prepare(query)
+		if err != nil {
+			return err
+		}
+		s.stmts[query] = stmt
+	}
+	// SQLite follows links, and puts the log next to the file they lead to.
+	var file string
+	if err := s.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+		return err
+	}
+	s.log = &wal{path: file + "-wal", syncFile: syncFile}
+	if _, err := os.Stat(s.log.path); err != nil {
+		return err
+	}
 	read, err := sql.Open("sqlite", dsn(abs)+"&_pragma=query_only(1)")
 	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("sqlitestore: %w", err)
+		return err
 	}
-	read.SetMaxOpenConns(4)
-	return &Store{db: db, read: read}, nil
+	s.read = newReaders(read, s.log)
+	return nil
 }
 
 // initSchema creates the table. SQLite does not apply busy_timeout to the
@@ -132,15 +173,15 @@ func dsn(abs string) string {
 		"_pragma": {
 			fmt.Sprintf("busy_timeout(%d)", busyTimeout.Milliseconds()),
 			"journal_mode(WAL)",
-			"synchronous(FULL)", // sync every commit, not only checkpoints
-			"fullfsync(1)",      // on macOS, past the drive's own cache
+			"synchronous(NORMAL)", // sync checkpoints; the store syncs commits, see wal
+			"fullfsync(1)",        // on macOS, past the drive's own cache
 		},
 	}
 	return (&url.URL{Scheme: "file", Path: p, RawQuery: q.Encode()}).String()
 }
 
 // Close closes the file. Keys stay in it.
-func (s *Store) Close() error { return errors.Join(s.read.Close(), s.db.Close()) }
+func (s *Store) Close() error { return errors.Join(s.read.close(), s.db.Close()) }
 
 // DB returns the store's own connection to the file, for creating the tables of
 // Transactional tools. There is only one: a call that needs it waits for as
@@ -151,12 +192,16 @@ func (s *Store) DB() *sql.DB { return s.db }
 func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (idempotency.Record, error) {
 	// Look first without the write lock, so that callers waiting for a key
 	// do not hold up the call they wait for.
-	rec, err := lookup(ctx, s.read, []byte(key), fingerprint, time.Now())
+	rec, err := s.read.peek(ctx, []byte(key))
+	rec = due(rec, fingerprint)
 	if err == nil && rec.State == idempotency.Acquired {
 		err = s.write(ctx, func(tx *sql.Tx, now time.Time) error {
-			rec, err = claim(ctx, tx, []byte(key), fingerprint, now, lease, keep)
+			rec, err = s.claim(ctx, tx, []byte(key), fingerprint, now, lease, keep)
 			return err
 		})
+		if err == nil && (rec.State == idempotency.Acquired || rec.State == idempotency.Done) {
+			err = s.log.sync()
+		}
 	}
 	if err != nil {
 		return idempotency.Record{}, fmt.Errorf("sqlitestore: acquire: %w", err)
@@ -166,35 +211,49 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 
 // claim takes the key if it may, inside a transaction that holds the write
 // lock.
-func claim(ctx context.Context, tx *sql.Tx, key []byte, fingerprint string, now time.Time, lease, keep time.Duration) (idempotency.Record, error) {
-	rec, err := lookup(ctx, tx, key, fingerprint, now)
-	if err != nil || rec.State != idempotency.Acquired {
-		return rec, err
+func (s *Store) claim(ctx context.Context, tx *sql.Tx, key []byte, fingerprint string, now time.Time, lease, keep time.Duration) (idempotency.Record, error) {
+	rec := idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: rand.Text(), Now: now}
+	insert := func() (free bool, err error) {
+		end := now.Add(lease)
+		res, err := tx.StmtContext(ctx, s.stmts[insertSQL]).ExecContext(ctx,
+			key, fingerprint, rec.Token, end.UnixMicro(), end.Add(keep).UnixMicro())
+		if err != nil {
+			return false, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return false, err
+		}
+		fence, err := res.LastInsertId()
+		rec.Fence = uint64(fence)
+		return true, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE key = ?`, key); err != nil {
-		return rec, err
+	free, err := insert()
+	if err == nil && !free {
+		old, err := s.peekTx(ctx, tx, key, now)
+		if err != nil {
+			return old, err
+		}
+		if old = due(old, fingerprint); old.State != idempotency.Acquired {
+			return old, nil
+		}
+		rec.TakenOver, rec.Vanished = old.TakenOver, old.Vanished
+		if _, err := tx.StmtContext(ctx, s.stmts[deleteSQL]).ExecContext(ctx, key); err != nil {
+			return rec, err
+		}
+		if _, err := insert(); err != nil {
+			return rec, err
+		}
 	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM idempotency_keys WHERE fence IN (SELECT fence FROM idempotency_keys WHERE forget_at <= ? LIMIT ?)`,
-		now.UnixMicro(), sweepLimit); err != nil {
-		return rec, err
+	if err == nil && s.calls.Add(1)%sweepEvery == 1 {
+		_, err = tx.StmtContext(ctx, s.stmts[sweepSQL]).ExecContext(ctx, now.UnixMicro(), sweepLimit)
 	}
-	rec.Token, rec.Now = rand.Text(), now
-	end := now.Add(lease)
-	res, err := tx.ExecContext(ctx,
-		`INSERT INTO idempotency_keys (key, fingerprint, token, until, forget_at) VALUES (?, ?, ?, ?, ?)`,
-		key, fingerprint, rec.Token, end.UnixMicro(), end.Add(keep).UnixMicro())
-	if err != nil {
-		return rec, err
-	}
-	fence, err := res.LastInsertId()
-	rec.Fence = uint64(fence)
 	return rec, err
 }
 
 // Begin implements [idempotency.TxStore].
 func (s *Store) Begin(ctx context.Context, key, fingerprint string, _, keep time.Duration) (idempotency.Record, idempotency.Tx, error) {
-	rec, err := lookup(ctx, s.read, []byte(key), fingerprint, time.Now())
+	rec, err := s.read.peek(ctx, []byte(key))
+	rec = due(rec, fingerprint)
 	if err != nil || rec.State != idempotency.Acquired {
 		return rec, nil, wrap("begin", err)
 	}
@@ -221,10 +280,10 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 		conn.Close()
 		return rec, nil, err
 	}
-	c := &sqltx.Claim{Tx: tx, End: sync.OnceFunc(func() { cancel(); g.stop(); conn.Close() })}
+	c := &sqltx.Claim{Tx: tx, Sync: s.log.sync, End: sync.OnceFunc(func() { cancel(); g.stop(); conn.Close() })}
 	// The claim is a hold that has lapsed already. Nobody sees it, unless the
 	// tool commits on its own: then the key is found abandoned, not free.
-	rec, err = claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)
+	rec, err = s.claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)
 	if err == nil && rec.State == idempotency.Acquired {
 		err = c.Mark(ctx)
 	}
@@ -233,7 +292,7 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 		return rec, nil, err
 	}
 	c.Save = func(ctx context.Context, result []byte) error {
-		return complete(ctx, tx, time.Now(), key, rec.Token, result, keep)
+		return s.complete(ctx, tx, time.Now(), key, rec.Token, result, keep)
 	}
 	c.Settle = func(ctx context.Context, result []byte) (bool, error) {
 		err := s.Complete(ctx, key, rec.Token, result, keep)
@@ -241,9 +300,12 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 			return err == nil, err
 		}
 		var done bool
-		err = s.read.QueryRowContext(ctx, `SELECT done FROM idempotency_keys WHERE key = ? AND token = ?`, []byte(key), rec.Token).Scan(&done)
-		if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, `SELECT done FROM idempotency_keys WHERE key = ? AND token = ?`, []byte(key), rec.Token).Scan(&done)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
 			return false, nil
+		case done:
+			err = s.log.sync()
 		}
 		return done, err
 	}
@@ -287,14 +349,17 @@ func (g *guard) hooks(commit sqlite.CommitHookFn, rollback sqlite.RollbackHookFn
 
 // Lookup implements [idempotency.Store].
 func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, error) {
-	rec, err := peek(ctx, s.read, []byte(key), time.Now())
+	rec, err := s.read.peek(ctx, []byte(key))
 	if err == nil && rec.State == idempotency.Free {
 		// A transaction may hold the key without anyone seeing it. There is
 		// none while this one has the write lock.
 		err = s.write(ctx, func(tx *sql.Tx, now time.Time) error {
-			rec, err = peek(ctx, tx, []byte(key), now)
+			rec, err = s.peekTx(ctx, tx, []byte(key), now)
 			return err
 		})
+		if err == nil && rec.State == idempotency.Done {
+			err = s.log.sync()
+		}
 	}
 	return rec, wrap("lookup", err)
 }
@@ -306,19 +371,17 @@ func wrap(op string, err error) error {
 	return fmt.Errorf("sqlitestore: %s: %w", op, err)
 }
 
-type querier interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
+func (s *Store) peekTx(ctx context.Context, tx *sql.Tx, key []byte, now time.Time) (idempotency.Record, error) {
+	return scan(tx.StmtContext(ctx, s.stmts[peekSQL]).QueryRowContext(ctx, key, now.UnixMicro()), now)
 }
 
-// peek reports the stored state of a key.
-func peek(ctx context.Context, q querier, key []byte, now time.Time) (rec idempotency.Record, err error) {
+// scan reads the stored state of a key from the answer to peekSQL.
+func scan(row *sql.Row, now time.Time) (rec idempotency.Record, err error) {
 	var (
 		done  bool
 		until int64
 	)
-	err = q.QueryRowContext(ctx,
-		`SELECT fence, fingerprint, done, until, result FROM idempotency_keys WHERE key = ? AND forget_at > ?`,
-		key, now.UnixMicro()).Scan(&rec.Fence, &rec.Fingerprint, &done, &until, &rec.Result)
+	err = row.Scan(&rec.Fence, &rec.Fingerprint, &done, &until, &rec.Result)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return idempotency.Record{State: idempotency.Free}, nil
@@ -334,25 +397,26 @@ func peek(ctx context.Context, q querier, key []byte, now time.Time) (rec idempo
 	return rec, nil
 }
 
-// lookup reports what a caller of Acquire is due: the stored state, or
-// Acquired, without a token or fence, if it may take the key.
-func lookup(ctx context.Context, q querier, key []byte, fingerprint string, now time.Time) (idempotency.Record, error) {
-	rec, err := peek(ctx, q, key, now)
+// due returns what a caller of Acquire is due: the stored state, or Acquired,
+// without a token or fence, if it may take the key.
+func due(rec idempotency.Record, fingerprint string) idempotency.Record {
 	switch {
-	case err != nil:
-		return rec, err
 	case rec.State == idempotency.Free:
-		return idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint}, nil
+		return idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint}
 	case rec.State == idempotency.Lapsed && rec.Fingerprint == fingerprint:
-		return idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, TakenOver: true, Vanished: rec.Fence}, nil
+		return idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, TakenOver: true, Vanished: rec.Fence}
 	}
-	return rec, nil // Lapsed: only a retry of the same call may take the key over
+	return rec // Lapsed: only a retry of the same call may take the key over
 }
 
 // write runs fn in a transaction that holds the write lock. Waiting for the
 // lock can take a while, so now is read once it is held. An error means that
-// nothing was stored, even if ctx ended during the commit.
+// nothing was stored, even if ctx ended during the commit. If none is returned,
+// the change is there for all to see, but not yet sure to last.
 func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error) error {
+	if err := s.log.failed(); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -364,39 +428,38 @@ func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx, now time.Time) er
 	return tx.Commit()
 }
 
-// Extend implements [idempotency.Store].
+// Extend implements [idempotency.Store]. It does not wait for the disk: if the power
+// goes, so does the call that holds the key.
 func (s *Store) Extend(ctx context.Context, key, token string, lease time.Duration) error {
-	return s.asHolder(ctx, "extend", func(tx *sql.Tx, now time.Time) error {
+	return asHolder("extend", s.write(ctx, func(tx *sql.Tx, now time.Time) error {
 		end := now.Add(lease).UnixMicro()
-		return one(tx.ExecContext(ctx, `UPDATE idempotency_keys SET until = ?, forget_at = forget_at + ? - until WHERE key = ? AND token = ? AND done = 0`,
-			end, end, []byte(key), token))
-	})
+		return one(tx.StmtContext(ctx, s.stmts[extendSQL]).ExecContext(ctx, end, end, []byte(key), token))
+	}))
 }
 
 // Complete implements [idempotency.Store].
 func (s *Store) Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error {
-	return s.asHolder(ctx, "complete", func(tx *sql.Tx, now time.Time) error {
-		return complete(ctx, tx, now, key, token, result, ttl)
-	})
+	return asHolder("complete", s.settle(ctx, func(tx *sql.Tx, now time.Time) error {
+		return s.complete(ctx, tx, now, key, token, result, ttl)
+	}))
 }
 
-func complete(ctx context.Context, tx *sql.Tx, now time.Time, key, token string, result []byte, ttl time.Duration) error {
+func (s *Store) complete(ctx context.Context, tx *sql.Tx, now time.Time, key, token string, result []byte, ttl time.Duration) error {
 	end := now.Add(ttl).UnixMicro()
-	return one(tx.ExecContext(ctx, `UPDATE idempotency_keys SET done = 1, result = ?, until = ?, forget_at = ? WHERE key = ? AND token = ? AND done = 0`,
-		result, end, end, []byte(key), token))
+	return one(tx.StmtContext(ctx, s.stmts[completeSQL]).ExecContext(ctx, result, end, end, []byte(key), token))
 }
 
 // Release implements [idempotency.Store].
 func (s *Store) Release(ctx context.Context, key, token string) error {
-	return s.asHolder(ctx, "release", func(tx *sql.Tx, _ time.Time) error {
-		return one(tx.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE key = ? AND token = ? AND done = 0`, []byte(key), token))
-	})
+	return asHolder("release", s.settle(ctx, func(tx *sql.Tx, _ time.Time) error {
+		return one(tx.StmtContext(ctx, s.stmts[releaseSQL]).ExecContext(ctx, []byte(key), token))
+	}))
 }
 
 // Resolve implements [idempotency.Store].
 func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record, result []byte) error {
-	return s.asHolder(ctx, "resolve", func(tx *sql.Tx, now time.Time) error {
-		rec, err := peek(ctx, tx, []byte(key), now)
+	return asHolder("resolve", s.settle(ctx, func(tx *sql.Tx, now time.Time) error {
+		rec, err := s.peekTx(ctx, tx, []byte(key), now)
 		switch {
 		case err != nil:
 			return err
@@ -408,7 +471,7 @@ func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record,
 		}
 		return one(tx.ExecContext(ctx, `UPDATE idempotency_keys SET done = 1, result = ?, until = forget_at WHERE fence = ?`,
 			result, int64(rec.Fence)))
-	})
+	}))
 }
 
 // one returns ErrNotHolder if a statement that should change the key's row
@@ -423,8 +486,15 @@ func one(res sql.Result, err error) error {
 	return idempotency.ErrNotHolder
 }
 
-func (s *Store) asHolder(ctx context.Context, op string, fn func(tx *sql.Tx, now time.Time) error) error {
-	err := s.write(ctx, fn)
+// settle is write, but the change is sure to last once it returns nil.
+func (s *Store) settle(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error) error {
+	if err := s.write(ctx, fn); err != nil {
+		return err
+	}
+	return s.log.sync()
+}
+
+func asHolder(op string, err error) error {
 	if err == idempotency.ErrNotHolder {
 		return err
 	}

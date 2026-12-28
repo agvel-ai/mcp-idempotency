@@ -47,6 +47,9 @@ type Claim struct {
 	// Settle finds out, outside Tx, what became of the claim after a commit
 	// failed. It stores result if the tool committed Tx itself.
 	Settle func(ctx context.Context, result []byte) (committed bool, err error)
+	// Sync, unless nil, waits until a commit is sure to last. It is called after
+	// End.
+	Sync func() error
 	// End frees what Tx used.
 	End func()
 }
@@ -74,7 +77,10 @@ func (c *Claim) Commit(ctx context.Context, result []byte) error {
 	}
 	if err == nil {
 		c.End()
-		return nil
+		if c.Sync == nil {
+			return nil
+		}
+		return c.Sync()
 	}
 	c.Rollback()
 	committed, sErr := c.Settle(ctx, result)
