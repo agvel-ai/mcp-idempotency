@@ -1,0 +1,105 @@
+Speed of mcp-idempotency beside the real code of other MCP retry tools. 28 Dec 2026, Apple M4 Pro, macOS 27.2.1,
+Go 1.27.5, Node 26.15.1, PostgreSQL 17.12 with 8 connections per server. mcp-retry-safe bbff6e7, mcp-tool-idempotency 8c6ccc4, mcp-idempotent 17bb541,
+cortex9-mcp-idempotency-journal 245b2da, epistemic-guard e49e170.
+
+1 or 16 callers, each sending its next call when the last is answered, over stdio unless it says HTTP. After 0.5 s to
+warm up, calls with new keys for 2 s, then repeats of the same keys for 1 s. Median of the runs, lowest and highest in
+brackets; the runs took turns, each on a quiet machine. A run counts only if every new key ran the tool exactly once
+and no repeat ran it. MB: memory of all server processes at the end.
+
+cortex9 syncs with fdatasync, which waits for the disk on Linux and which macOS lacks. The study's patch, used here too,
+puts fsync in its place, which on macOS leaves data in the drive's cache. So it was measured twice: that way beside our
+stores patched to do the same, and patched to force its records to disk beside our stores as they are.
+
+Two servers, one PostgreSQL, every commit forced to disk. The tool does nothing.
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+mcp-idempotency, postgresstore                          1          124 (116-127)    8.00   10.03      4586    49    5
+mcp-tool-idempotency                                    1          112 (102-115)    8.97   11.84      9604   242    5
+mcp-retry-safe                                          1           104 (93-106)    9.77   12.32       189   190    5
+mcp-idempotency, postgresstore                         16       1012 (1009-1020)   15.91   20.10     37014    52    5
+mcp-retry-safe                                         16         995 (910-1004)   15.92   20.69      1981   222    5
+mcp-tool-idempotency                                   16         979 (950-1004)   15.99   21.69     66493   359    5
+
+The same, and the tool writes a row to that PostgreSQL.
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+no layer, Go                                            1          243 (229-246)    4.01    8.04         -    44    5
+no layer, Node                                          1          238 (230-282)    4.02    5.64         -   157    5
+mcp-idempotency, Transactional                          1          218 (198-232)    4.91    5.96      6556    49    5
+mcp-idempotency, OneShot                                1             82 (74-82)   12.03   16.34      4620    48    5
+mcp-tool-idempotency                                    1             76 (69-78)   12.98   16.96      9473   230    5
+mcp-retry-safe                                          1             75 (74-78)   13.01   16.15       202   197    5
+no layer, Node                                         16       2012 (2000-2050)    7.98   11.81         -   208    5
+no layer, Go                                           16       2004 (1974-2055)    7.98   11.09         -    48    5
+mcp-idempotency, Transactional                         16       1818 (1791-1890)    8.02   13.89     25563    57    5
+mcp-idempotency, OneShot                               16          676 (658-688)   23.74   28.00     37361    52    5
+mcp-retry-safe                                         16          662 (642-664)   23.89   28.47      1996   220    5
+mcp-tool-idempotency                                   16          655 (644-676)   23.97   30.03     66689   354    5
+
+Two servers, one PostgreSQL, commits left in the drive's cache. The tool does nothing.
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+mcp-idempotency, postgresstore                          1       5287 (5232-5894)    0.17    0.39     11480    50    3
+mcp-retry-safe                                          1       4603 (4549-4666)    0.20    0.44      5643   317    3
+mcp-tool-idempotency                                    1       3971 (3848-4388)    0.23    0.50     10133   281    3
+mcp-retry-safe                                         16    24159 (23169-24182)    0.64    1.35     34884   427    3
+mcp-tool-idempotency                                   16    23292 (23109-24152)    0.66    1.34     70377   366    3
+mcp-idempotency, postgresstore                         16    20425 (20306-20602)    0.75    1.50     45866    57    3
+
+The same, and the tool writes a row to that PostgreSQL.
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+no layer, Go                                            1    11302 (10290-11389)    0.08    0.21         -    49    3
+no layer, Node                                          1    10154 (10042-10822)    0.09    0.24         -   284    3
+mcp-idempotency, OneShot                                1       4508 (4168-4821)    0.20    0.43     11413    51    3
+mcp-idempotency, Transactional                          1       4007 (3930-4115)    0.23    0.47      6505    50    3
+mcp-retry-safe                                          1       3515 (3311-3674)    0.26    0.54      5281   306    3
+mcp-tool-idempotency                                    1       3244 (3006-3465)    0.29    0.55      9838   284    3
+no layer, Node                                         16    57155 (55396-59417)    0.26    0.81         -   371    3
+no layer, Go                                           16    39406 (38490-41030)    0.37    0.88         -    53    3
+mcp-retry-safe                                         16    18926 (18655-19120)    0.80    1.71     35909   399    3
+mcp-tool-idempotency                                   16    18045 (17939-18368)    0.86    1.60     71274   366    3
+mcp-idempotency, OneShot                               16    15945 (15836-16259)    0.97    1.77     45550    57    3
+mcp-idempotency, Transactional                         16    14069 (13992-14102)    1.10    1.93     26583    57    3
+
+One server, records in local files, forced to disk (F_FULLFSYNC).
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+cortex9, patched to do so                               1          242 (236-256)    4.02    5.31     40876    82    5
+mcp-idempotency, filestore                              1          128 (128-129)    7.98    8.92     24907    23    5
+mcp-idempotency, sqlitestore                            1          120 (118-121)    8.03   10.02     18828    28    5
+mcp-idempotency, filestore                             16       1612 (1602-1974)    9.95   15.02     59829    24    5
+mcp-idempotency, sqlitestore                           16       1323 (1314-1736)   10.12   22.98     51210    40    5
+cortex9, patched to do so                              16          244 (242-250)   62.99   83.85    153452    81    5
+
+One server, records in local files, left in the drive's cache (fsync on macOS).
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+cortex9                                                 1    14173 (13768-14424)    0.07    0.12     38979   255    5
+mcp-idempotency, filestore, patched to do so            1     11575 (3789-11864)    0.08    0.18     24506    37    5
+mcp-idempotency, sqlitestore, patched to do so          1       6732 (2332-6953)    0.14    0.35     18059    49    4
+mcp-retry-safe, PGlite                                  1       4594 (3997-4783)    0.20    0.64      5162   643    5
+mcp-tool-idempotency, PGlite                            1       4156 (3199-4272)    0.23    0.71      9161   612    5
+epistemic-guard, over HTTP                              1          170 (166-172)    5.60   11.96      1086   230    5
+mcp-idempotency, filestore, patched to do so           16     61274 (4758-67250)    0.23    0.87     70623    98    5
+cortex9                                                16    25404 (24280-25914)    0.61    0.90    142657   326    5
+mcp-idempotency, sqlitestore, patched to do so         16     22537 (1328-23040)    0.68    1.35     48677    51    5
+mcp-retry-safe, PGlite                                 16       5404 (5250-5488)    2.75    4.92      6217   661    5
+mcp-tool-idempotency, PGlite                           16       4866 (3534-4916)    3.06    5.47     12169   625    5
+epistemic-guard, over HTTP                             16        no run finished
+
+One server, records in memory only.
+                                                  callers            new calls/s  p50 ms  p99 ms repeats/s    MB runs
+no layer, Node                                          1    40992 (40374-41288)    0.02    0.05         -   170    5
+mcp-tool-idempotency                                    1    32052 (31989-34064)    0.03    0.07     34653   376    5
+mcp-retry-safe                                          1    28956 (27130-32918)    0.03    0.07     29577   350    5
+no layer, Go                                            1    23508 (23078-28420)    0.04    0.09         -    24    5
+mcp-idempotency, MemoryStore                            1    20223 (19742-22227)    0.05    0.12     24467    59    5
+mcp-idempotent                                          1    16760 (15850-17900)    0.06    0.13     47321   360    5
+no layer, Node, over HTTP                               1    10614 (10346-10834)    0.08    0.26         -   220    5
+no layer, Node                                         16 163410 (161762-168030)    0.08    0.64         -   178    5
+mcp-tool-idempotency                                   16    98367 (93712-99982)    0.14    0.98    103188  1125    5
+mcp-retry-safe                                         16    84908 (82281-87177)    0.17    0.97     89749   710    5
+mcp-idempotent                                         16    69632 (67786-70842)    0.20    1.00    235989   535    5
+no layer, Go                                           16    66535 (64773-68078)    0.23    0.50         -    24    5
+mcp-idempotency, MemoryStore                           16    58384 (57943-58664)    0.26    0.60     76662   131    5
+no layer, Node, over HTTP                              16    17342 (16102-17542)    0.76    2.48         -   242    5
+
+Runs that do not count: all 5 of epistemic-guard with 16 callers, whose proxy closed a connection, and 1 of
+mcp-idempotency with sqlitestore and 1 caller, where a call got no answer in 20 s. That was the Go runtime
+(golang/go#81759): a server on stdin can freeze while the garbage collector stops the world.

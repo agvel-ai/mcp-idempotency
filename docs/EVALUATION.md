@@ -29,6 +29,7 @@ Each instrument is aimed at a different way to be wrong.
 | `storetest` | any `Store` or `TxStore`: memory, files, SQLite, PostgreSQL 14 and 18 | the store rules the middleware relies on |
 | `cmd/rivalbench` | the real library beside Go models of six other tools | how the policies compare on the same faults |
 | a published study, run with this library added | the real library beside the real code of five other tools | whether an outside test agrees |
+| a load generator | the same tools as servers, 1 or 16 callers | what each costs per call |
 
 The numbers from `cmd/rivalbench` come from **models**, not from the rivals' code. Each model
 is a small Go reimplementation of the policy read from the rival's source at a
@@ -259,6 +260,46 @@ What to know before relying on it:
   study has no licence.
 - mcp-retry-safe is at bbff6e7 there, not at the commit modelled above. mcp-once is not in the study.
 
+### Speed, beside the tools' real code
+
+The tools from that study under load, each server behind the same load generator, on an
+Apple M4 Pro. The library runs on Go, the others on Node, Rust or Python, so part of any
+difference is the language. A run counts only if every new key ran the tool exactly once.
+Medians of 5 runs, new calls per second ([raw](results/speed.txt), with latency, repeats
+and memory):
+
+| records and effects, forced to disk | callers | mcp-idempotency | mcp-retry-safe | mcp-tool-idempotency | cortex9 |
+|---|---:|---:|---:|---:|---:|
+| two servers, the tool writes to the same PostgreSQL | 16 | **1,818** (`Transactional`) | 662 | 655 | |
+| | 1 | **218** | 75 | 76 | |
+| two servers, PostgreSQL, the tool acts elsewhere | 16 | 1,012 | 995 | 979 | |
+| | 1 | 124 | 104 | 112 | |
+| one server, local files | 16 | **1,612** (`filestore`) | | | 244 |
+| | 1 | 128 | | | **242** |
+
+- **Why the first row differs:** `Transactional` commits the tool's row and its record
+  together. The others commit three times: the claim, the row, the result. Without any
+  layer the same Go server does 2,004 a second.
+- **Why the last two differ:** cortex9 syncs once per call and one call after another.
+  `filestore` syncs twice per call, the second time so that a result survives a power
+  cut, but callers who wait at the same moment share a sync.
+- **Memory:** two servers on PostgreSQL took 52 to 57 MB with this library, and 220 to 359 MB
+  with the two others.
+
+Slower than others:
+
+| | callers | mcp-idempotency | fastest other tool |
+|---|---:|---:|---:|
+| one caller, local files, forced to disk | 1 | 128 | 242 (cortex9) |
+| repeats answered from local files | 16 | 59,829 | 153,452 (cortex9, which answers in front of the server) |
+| PostgreSQL that does not wait for the disk, the tool writes to it too | 16 | 15,945 (`OneShot`) | 18,926 (mcp-retry-safe) |
+| memory only | 16 | 58,384 | 98,367 (mcp-tool-idempotency) |
+
+The first table comes from a disk that takes 4 ms to sync. The faster the disk, the
+smaller the lead: with syncs that cost almost nothing, `Transactional` fell behind
+(14,069 against 18,926). cortex9 was patched to wait for the disk on macOS, as it does on
+Linux. mcp-once also commits effect and record together, and was not measured.
+
 ## Verdict
 
 **Where it is better.** Of the MCP tools read here (cortex9-mcp-idempotency-journal and
@@ -279,6 +320,8 @@ as clean. Nothing here beats a tool that already deduplicates by a natural key.
 **Where it is worse.**
 
 - There is no Redis or DynamoDB store. mcp-retry-safe has both.
+- A single caller waits for two syncs per call where cortex9 waits for one, and some tools
+  are faster when nothing waits for a disk ([above](#speed-beside-the-tools-real-code)).
 - mcp-retry-safe prepared a server for recorded runs of the shared lost-response
   contract. Here the contract is only followed in shape (`TestLostResponseContract`),
   with a restart in place of its 24-hour wait.
