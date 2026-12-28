@@ -51,7 +51,7 @@ For all of them:
 - **One run per key.** Duplicates that arrive meanwhile wait for the first and get
   its result. Later ones get the stored result.
 - **No false answers.** "Executed" and "replayed" mean that the call ran to the
-  end. "Not started" means that this call left nothing behind.
+  end. "Not started" and "released" mean that this call did nothing.
 - **An old key is refused, not run again.** Keys made with `NewKey` say when they
   were made. Once the record may be gone (`TTL`, 24 hours by default), a retry is
   refused. A key you make up yourself carries no time and would run again:
@@ -71,9 +71,8 @@ What it cannot do:
 
 - Lose the store, and the keys are lost. That includes a PostgreSQL failover to a
   replica that had not received the last commits.
-- A `Check` that answers "it did not happen" while the first request is still on
-  its way to the provider lets the tool act twice. Answer `Unsure` until that can
-  no longer be.
+- A `Check` that answers "it did not happen" while the first request can still
+  arrive at the provider lets the tool act twice. Answer `Unsure` until it cannot.
 - The agent has to send the same key again. If it restarts, `StepKey` gives the
   same key for the same step of a run.
 
@@ -179,8 +178,9 @@ A `Transactional` tool has half of `Lease` to finish (15 seconds by default),
 because its transaction is open for that long. If it returns an error result, its
 writes are rolled back and the result is kept.
 
-A `Repeatable` handler whose key is taken over by another call is cancelled with
-`ErrLeaseLost` as the context's cause.
+If another call takes the key over, or may have because the store is out of reach,
+a handler that will be run again is cancelled with `ErrLeaseLost` as the context's
+cause.
 
 `Dedupe` advertises itself: it adds `experimental.idempotency` to the server's
 capabilities and marks each covered tool in `tools/list`.
@@ -265,11 +265,11 @@ calls. Keys are not derived from arguments, which would merge such calls.
 | duplicate after it finished | the stored result, with `_meta.idempotency-status: replayed` |
 | same key, other tool or arguments | `-32062` conflict |
 | holder's lease lapsed (process died) | `OneShot`: `-32063` outcome unknown, or what `Check` finds; `Repeatable`: runs it again |
-| handler returned a JSON-RPC error, was cancelled or panicked after it may have acted | `-32063` outcome unknown, kept for replay; with a `Check`, `-32061`, and the next retry checks |
+| handler returned a JSON-RPC error, was cancelled or panicked after it may have acted | `OneShot`: `-32063` outcome unknown, kept for replay; with a `Check`, or `Repeatable`: `-32061`, and the next retry checks or runs it again |
 | the same in a `Transactional` tool | rolled back; `-32060`, safe to retry |
 | the database did not confirm a commit | `-32061`; the retry finds out |
-| no record, and the key is older than `TTL` | `-32064`, not run |
-| handler returned `_meta.retryable: true` | the key is released; a retry runs again |
+| no record, and the key is older than `MaxKeyAge` (`TTL` by default) | `-32064`, not run |
+| handler returned an error with `_meta.retryable: true` | the result, with status `released`; a retry runs again |
 | call refused before it ran (unknown tool) | the error; the key is released |
 | store failed before running | `-32060` not started, safe to retry |
 | store failed after running | the result, with status `unrecorded` |
@@ -290,10 +290,10 @@ gives up is answered as not started.
 | name | value |
 |---|---|
 | request key | `params._meta["idempotency-key"]`, a string of 1 to 255 bytes |
-| result status | `_meta["idempotency-status"]`: `executed`, `replayed` or `unrecorded` |
+| result status | `_meta["idempotency-status"]`: `executed`, `replayed`, `released` or `unrecorded` |
 | server capability | `capabilities.experimental.idempotency`: `{metaKey, ttlSeconds}` |
 | tool mark | `tools/list` tool `_meta.idempotency.dedupe: true` |
-| `-32060` | this call left nothing behind; `data.retryAfterMs` |
+| `-32060` | this call did nothing; `data.retryAfterMs` |
 | `-32061` | not settled yet; ask again with the same key; `data.retryAfterMs` |
 | `-32062` | key conflict |
 | `-32063` | outcome unknown |
@@ -316,8 +316,8 @@ func TestMyStore(t *testing.T) {
 
 Each key's operations must be linearizable, and a holder keeps its key past
 its lease until another call takes it over. Keys hold bytes a client chose, a
-zero byte included. A write that returns an error should not have taken effect:
-`Dedupe` tries again, and would be told that another call took the key.
+zero byte included. If the answer to a write is lost, the store should find out
+what became of it.
 
 ## Compared with the closest projects
 

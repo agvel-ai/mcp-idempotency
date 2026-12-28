@@ -45,7 +45,7 @@ var mutants = []mutant{
 	{"a handler goes on when the store cannot renew its lease", "server.go", "(lost || elapsed(held) >= c.opts.Lease)", "lost", ".", "StoreOutage"},
 	{"a raised TTL makes old keys good again", "server.go", "if o.MaxKeyAge <= 0 || o.MaxKeyAge > o.TTL {", "if true {", ".", "OldKey"},
 	{"a flow that starts over waits for a vanished round", "server.go", "		c.fp = rec.Fingerprint\n		return nil, nil, false", "		return nil, c.inProgress(\"another call\"), true", ".", "InputFlow"},
-	{"a released result is called executed", "keys.go", `StatusReleased = "released"`, "StatusReleased = StatusExecuted", ".", "EveryInterleaving"},
+	{"a released result is called executed", "server.go", "withStatus(ctr, c.key, StatusReleased)", "withStatus(ctr, c.key, StatusExecuted)", ".", "EveryInterleaving"},
 	{"a late call settles the outcome of another", "server.go", "return strconv.AppendUint(bytes.Clone(unknownPrefix), fence, 10)", "return strconv.AppendUint(bytes.Clone(unknownPrefix), 0, 10)", ".", "LateFinish"},
 	{"a late call does not settle its own outcome", "server.go", "errors.Is(err, ErrNotHolder) && c.runsOnce() && !isUnknown(data)", "false", ".", "LateFinish"},
 	{"an expired key is run", "server.go", "case age > c.opts.MaxKeyAge-skew:", "case false:", ".", "OldKey"},
