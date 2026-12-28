@@ -109,8 +109,8 @@ func (s *Store) put(key string, r *record, result []byte) uint64 {
 	return s.seq
 }
 
-// delete does the same with an entry that key is free.
-func (s *Store) delete(key string) uint64 {
+// erase does the same with an entry that key is free.
+func (s *Store) erase(key string) uint64 {
 	s.block = appendString(append(s.block, entryDelete), key)
 	return s.seq
 }
@@ -171,7 +171,6 @@ func (s *Store) begin(buf []byte, seq uint64, at int64) {
 // so a file that is longer than a header has a good one.
 func (s *Store) create(g *segment) (err error) {
 	if g.f, err = os.OpenFile(g.path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600); err != nil {
-		g.f = nil
 		return err
 	}
 	if _, err := g.f.Write(g.header()); err != nil {
@@ -223,15 +222,7 @@ func (s *Store) open() error {
 	if !made && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	s.lock = lock
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			err = errors.New("it is open already, maybe in another process")
-		}
+	if err := s.takeLock(); err != nil {
 		return err
 	}
 	paths, err := filepath.Glob(filepath.Join(escape(s.dir), "*.log"))
@@ -270,6 +261,18 @@ func (s *Store) open() error {
 		}
 	}
 	return s.deleteOld(now)
+}
+
+// takeLock fails if any process has the store open. Closing s.lock frees it.
+func (s *Store) takeLock() (err error) {
+	if s.lock, err = os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600); err != nil {
+		return err
+	}
+	err = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return errors.New("it is open already, maybe in another process")
+	}
+	return err
 }
 
 // escape makes Glob take dir as it is.
@@ -334,7 +337,6 @@ func (s *Store) read(g *segment, last bool) (at int64, err error) {
 		return empty()
 	}
 	if g.f, err = os.OpenFile(g.path, os.O_RDWR, 0); err != nil {
-		g.f = nil
 		return 0, err
 	}
 	if !last {
@@ -440,8 +442,8 @@ func (d *decoder) string() []byte {
 	return v
 }
 
-// release closes the files, and lets others open the store.
-func (s *Store) release() {
+// closeFiles also lets others open the store.
+func (s *Store) closeFiles() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, g := range s.segs {

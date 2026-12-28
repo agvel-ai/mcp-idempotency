@@ -108,20 +108,21 @@ func Open(dir string) (*Store, error) { return open(dir, (*os.File).Sync) }
 
 func open(dir string, syncFile func(*os.File) error) (*Store, error) {
 	abs, err := filepath.Abs(dir)
-	if err == nil {
-		s := &Store{dir: abs, records: map[string]*record{}, syncFile: syncFile}
-		s.disk.Sync = s.flush
-		if err = s.open(); err == nil {
-			return s, nil
-		}
-		s.release()
+	if err != nil {
+		return nil, fmt.Errorf("filestore: open %s: %w", dir, err)
 	}
-	return nil, fmt.Errorf("filestore: open %s: %w", dir, err)
+	s := &Store{dir: abs, records: map[string]*record{}, syncFile: syncFile}
+	s.disk.Sync = s.flush
+	if err := s.open(); err != nil {
+		s.closeFiles()
+		return nil, fmt.Errorf("filestore: open %s: %w", dir, err)
+	}
+	return s, nil
 }
 
 // Close closes the files. Keys stay in them.
 func (s *Store) Close() error {
-	s.disk.Stop(errClosed, s.release)
+	s.disk.Stop(errClosed, s.closeFiles)
 	return nil
 }
 
@@ -176,7 +177,9 @@ func (s *Store) acquire(key, fingerprint string, lease, keep time.Duration) (rec
 		state := old.state(now)
 		// Only a retry of the same call may take a lapsed key over.
 		if state != idempotency.Lapsed || old.fingerprint != fingerprint {
-			rec, err := s.report(old, state) // unlocks
+			found := *old
+			s.mu.Unlock()
+			rec, err := s.report(found, state)
 			rec.Fence = 0
 			return rec, err
 		}
@@ -199,24 +202,23 @@ func (s *Store) acquire(key, fingerprint string, lease, keep time.Duration) (rec
 	return rec, nil
 }
 
-// report returns what is stored about a key, once it is sure to last: whoever
-// changed it may still be waiting for the disk. The caller holds s.mu, which report
-// lets go.
-func (s *Store) report(r *record, state idempotency.State) (idempotency.Record, error) {
-	rec := idempotency.Record{State: state, Fingerprint: r.fingerprint, Fence: r.fence}
-	block, seg, off, size, sum := r.block, r.seg, r.off, r.size, r.sum
-	s.mu.Unlock()
-	if err := s.wait(block); err != nil {
+// report returns what r, a copy of a record, says about a key, once it is sure to
+// last: whoever changed it may still be waiting for the disk. The caller must not
+// hold s.mu.
+func (s *Store) report(r record, state idempotency.State) (idempotency.Record, error) {
+	if err := s.wait(r.block); err != nil {
 		return idempotency.Record{}, err
 	}
+	rec := idempotency.Record{State: state, Fingerprint: r.fingerprint, Fence: r.fence}
 	if state != idempotency.Done {
 		return rec, nil
 	}
-	rec.Result = make([]byte, size)
-	if _, err := seg.f.ReadAt(rec.Result, off); err != nil {
+	rec.Result = make([]byte, r.size)
+	// The segment has its file only once the block is on disk.
+	if _, err := r.seg.f.ReadAt(rec.Result, r.off); err != nil {
 		return idempotency.Record{}, err
 	}
-	if crc32.Checksum(rec.Result, castagnoli) != sum {
+	if crc32.Checksum(rec.Result, castagnoli) != r.sum {
 		return idempotency.Record{}, errDamaged
 	}
 	return rec, nil
@@ -234,62 +236,52 @@ func (s *Store) wait(block uint64) error {
 	return nil
 }
 
-// held returns the record of key if token holds it. An error means that s.mu is
-// not held.
-func (s *Store) held(key, token string) (*record, error) {
+// change calls do with the record of key if token holds it, and returns once the
+// block that do returns is on disk.
+func (s *Store) change(op, key, token string, do func(*record) (block uint64)) error {
 	if err := s.disk.Failed(); err != nil {
-		return nil, err
+		return wrap(op, err)
 	}
 	s.mu.Lock()
 	r := s.records[key]
 	if r == nil || r.done || r.token() != token {
 		s.mu.Unlock()
-		return nil, idempotency.ErrNotHolder
+		return idempotency.ErrNotHolder
 	}
-	return r, nil
+	block := do(r)
+	s.mu.Unlock() // the wait needs flush, which locks it
+	return wrap(op, s.wait(block))
 }
 
 // Extend implements [idempotency.Store].
 func (s *Store) Extend(_ context.Context, key, token string, lease time.Duration) error {
-	r, err := s.held(key, token)
-	if err != nil {
-		return wrap("extend", err)
-	}
-	end := time.Now().Add(lease).UnixMicro()
-	r.forget += end - r.until
-	r.until = end
-	block := s.put(key, r, nil)
-	if lease <= 0 {
-		r.wake() // one of those who wait can take over
-	}
-	s.mu.Unlock()
-	return wrap("extend", s.wait(block))
+	return s.change("extend", key, token, func(r *record) uint64 {
+		end := time.Now().Add(lease).UnixMicro()
+		r.forget += end - r.until
+		r.until = end
+		if lease <= 0 {
+			r.wake() // one of those who wait can take over
+		}
+		return s.put(key, r, nil)
+	})
 }
 
 // Complete implements [idempotency.Store].
 func (s *Store) Complete(_ context.Context, key, token string, result []byte, ttl time.Duration) error {
-	r, err := s.held(key, token)
-	if err != nil {
-		return wrap("complete", err)
-	}
-	r.done = true
-	r.forget = time.Now().Add(ttl).UnixMicro()
-	block := s.put(key, r, result)
-	r.wake()
-	s.mu.Unlock()
-	return wrap("complete", s.wait(block))
+	return s.change("complete", key, token, func(r *record) uint64 {
+		r.done = true
+		r.forget = time.Now().Add(ttl).UnixMicro()
+		r.wake()
+		return s.put(key, r, result)
+	})
 }
 
 // Release implements [idempotency.Store].
 func (s *Store) Release(_ context.Context, key, token string) error {
-	r, err := s.held(key, token)
-	if err != nil {
-		return wrap("release", err)
-	}
-	s.drop(key, r)
-	block := s.delete(key)
-	s.mu.Unlock()
-	return wrap("release", s.wait(block))
+	return s.change("release", key, token, func(r *record) uint64 {
+		s.drop(key, r)
+		return s.erase(key)
+	})
 }
 
 // Lookup implements [idempotency.Store].
@@ -316,9 +308,10 @@ func (s *Store) lookup(key string) (r *record, block uint64, rec idempotency.Rec
 		s.mu.Unlock()
 		return nil, 0, idempotency.Record{State: idempotency.Free}, s.wait(block)
 	}
-	block = r.block
-	rec, err = s.report(r, r.state(now)) // unlocks
-	return r, block, rec, err
+	found, state := *r, r.state(now)
+	s.mu.Unlock()
+	rec, err = s.report(found, state)
+	return r, found.block, rec, err
 }
 
 // Resolve implements [idempotency.Store].
@@ -341,7 +334,7 @@ func (s *Store) Resolve(_ context.Context, key string, old idempotency.Record, r
 	var block uint64
 	if result == nil {
 		s.drop(key, r)
-		block = s.delete(key)
+		block = s.erase(key)
 	} else {
 		r.done = true
 		block = s.put(key, r, result)

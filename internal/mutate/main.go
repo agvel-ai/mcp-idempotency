@@ -89,7 +89,7 @@ var mutants = []mutant{
 
 	{"file: callers are told before the disk has it", "filestore/log.go", "	if err := s.syncFile(seg.f); err != nil {\n		return err\n	}\n", "", file, "PowerCut"},
 	{"file: a new file is not sure to be found", "filestore/log.go", "errors.Join(s.syncFile(g.f), s.syncDir(s.dir))", "s.syncFile(g.f)", file, "PowerCut"},
-	{"file: a duplicate is told before the disk has it", "filestore/filestore.go", "	if err := s.wait(block); err != nil {\n		return idempotency.Record{}, err\n	}\n", "	_ = block\n", file, "WaitsForTheDisk"},
+	{"file: a duplicate is told before the disk has it", "filestore/filestore.go", "	if err := s.wait(r.block); err != nil {\n		return idempotency.Record{}, err\n	}\n", "", file, "WaitsForTheDisk"},
 	{"file: a key looks free before the disk has it", "filestore/filestore.go", "idempotency.Free}, s.wait(block)", "idempotency.Free}, nil", file, "LookupWaits"},
 	{"file: a call that got its key is refused as the store closes", "filestore/filestore.go", "s.disk.Wait(); s.synced.Load() < block {", "s.disk.Wait(); err != nil {", file, "CloseWhile"},
 	{"file: what a killed process wrote is taken for synced", "filestore/log.go", "	return at, s.syncFile(g.f)\n", "	return at, nil\n", file, "PowerCut"},
@@ -101,7 +101,7 @@ var mutants = []mutant{
 	{"file: another call takes over a lapsed key", "filestore/filestore.go", " || old.fingerprint != fingerprint {", " {", file, "TestStore"},
 	{"file: a takeover is not reported", "filestore/filestore.go", "rec.TakenOver, rec.Vanished = true, old.fence", "", file, "TestStore"},
 	{"file: two callers settle the same outcome", "filestore/filestore.go", "r.block != seen {", "r.block != seen && false {", file, "TestStore"},
-	{"file: a wrong result is returned", "filestore/filestore.go", "!= sum {", "!= sum && false {", file, "DamagedResult"},
+	{"file: a wrong result is returned", "filestore/filestore.go", "!= r.sum {", "!= r.sum && false {", file, "DamagedResult"},
 	{"file: a damaged log is used", "filestore/log.go", "s.seq+uint64(len(rest))); ok {", "s.seq+uint64(len(rest))); ok && false {", file, "DamagedLog"},
 	{"file: an incomplete write stays in the log", "filestore/log.go", "	if len(rest) > 0 {\n		// Once", "	if false {\n		// Once", file, "CutOff"},
 	{"file: a released key comes back", "filestore/log.go", "			delete(s.records, key)\n			continue\n", "			continue\n", file, "LikeMemoryStore"},
