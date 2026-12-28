@@ -48,6 +48,7 @@ func Run(t *testing.T, newStore func(t *testing.T) idempotency.Store) {
 		{"EndedLeaseIsTakenOver", endedLease},
 		{"LookupChangesNothing", lookup},
 		{"ResolveReplacesOnlyWhatItSaw", resolve},
+		{"OneOfManyResolves", oneResolve},
 		{"AcquireTellsTheTime", tellsTime},
 	}
 	for _, c := range checks {
@@ -390,6 +391,39 @@ func resolve(t *testing.T, s idempotency.Store) {
 	state(t, s, "k", idempotency.Done)
 	time.Sleep(kept * 3 / 4)
 	state(t, s, "k", idempotency.Free)
+}
+
+func oneResolve(t *testing.T, s idempotency.Store) {
+	r := mustAcquire(t, s, "k", "fp")
+	if err := s.Complete(ctx, "k", r.Token, []byte("unknown"), ttl); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 20 {
+		old := state(t, s, "k", idempotency.Done)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var won []string
+		for i := range 8 {
+			wg.Go(func() {
+				result := fmt.Sprintf("known %d-%d", round, i)
+				switch err := s.Resolve(ctx, "k", old, []byte(result)); {
+				case err == nil:
+					mu.Lock()
+					defer mu.Unlock()
+					won = append(won, result)
+				case !errors.Is(err, idempotency.ErrNotHolder):
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if len(won) != 1 {
+			t.Fatalf("%d of 8 callers replaced the same result", len(won))
+		}
+		if d := state(t, s, "k", idempotency.Done); string(d.Result) != won[0] {
+			t.Fatalf("result %q, want %q", d.Result, won[0])
+		}
+	}
 }
 
 func tellsTime(t *testing.T, s idempotency.Store) {
