@@ -3,7 +3,7 @@
 | strategy | succeeded | outcome unknown | other errors | orders charged | duplicate charges | sends per order |
 |---|---:|---:|---:|---:|---:|---:|
 | no retry | 72.1% | 0.0% | 27.9% | 89.8% | 0 | 1.00 |
-| blind retry | 100.0% | 0.0% | 0.0% | 100.0% | 1229 | 1.38 |
+| blind retry | 100.0% | 0.0% | 0.0% | 100.0% | 1230 | 1.38 |
 | keys, server without Dedupe | 72.1% | 27.9% | 0.0% | 89.8% | 0 | 1.00 |
 | keys + Dedupe | 100.0% | 0.0% | 0.0% | 100.0% | 0 | 1.38 |
 | blind retry, tool deduplicates by order id | 100.0% | 0.0% | 0.0% | 100.0% | 0 | 1.38 |

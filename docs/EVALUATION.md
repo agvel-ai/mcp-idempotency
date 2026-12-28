@@ -8,17 +8,18 @@ measurements anyone can rerun:
 2. What does it do that other MCP retry and deduplication tools do not, and
    where is it worse?
 
-Everything here was measured on one machine (Go 1.25.0, linux/amd64) over the
-SDK's in-memory transport. The commands are at the end.
+Everything here was measured on one machine (Apple M4 Pro, Go 1.27.5,
+darwin/arm64) over the SDK's in-memory transport. The commands are at the end.
 
 ## Method
 
-Five instruments, each aimed at a different way to be wrong.
+Six instruments, each aimed at a different way to be wrong.
 
 | instrument | what it runs | what it can show |
 |---|---|---|
 | `cmd/faultbench` | the real library, seeded request drops, lost responses and attempt timeouts | duplicate effects, false failures and unknowns at volume |
 | `TestCrashPoints` | the real library, with the first attempt's process killed at each point of a call's life | what a retry does after a crash, per takeover policy and handler kind |
+| `TestKilledProcess` in `sqlitestore` | the real library in a separate process, killed after its handler acted | whether a new process on the same file still knows the key |
 | `regression_test.go` | 22 attacks from an adversarial review of the first version | that each break stays fixed, or is an accepted, documented limit |
 | `storetest` | any `Store` implementation | the store rules the middleware relies on |
 | `cmd/rivalbench` | the real library beside Go models of six other tools | how the policies compare on the same faults |
@@ -56,7 +57,7 @@ responses lost after it ran the call
 | strategy | succeeded | outcome unknown | other errors | orders charged | duplicate charges |
 |---|---:|---:|---:|---:|---:|
 | no retry | 72.1% | 0.0% | 27.9% | 89.8% | 0 |
-| blind retry | 100.0% | 0.0% | 0.0% | 100.0% | 1229 |
+| blind retry | 100.0% | 0.0% | 0.0% | 100.0% | 1230 |
 | keys, server without Dedupe | 72.1% | 27.9% | 0.0% | 89.8% | 0 |
 | keys + Dedupe | 100.0% | 0.0% | 0.0% | 100.0% | 0 |
 | blind retry, tool deduplicates by order id | 100.0% | 0.0% | 0.0% | 100.0% | 0 |
@@ -105,6 +106,11 @@ tell the two crashes apart. `TakeoverRerun` removes that false unknown and is
 safe only for handlers that check their backend first, or write through the key
 or `CallInfo.Fence`.
 
+The crash in that table is simulated on a store that outlives it.
+`TestKilledProcess` uses a real one: a process with `sqlitestore` finishes one
+call, acts on a second and is killed. A new process on the same file replays the
+first, answers outcome unknown for the second, and each effect happened once.
+
 ### Against other tools
 
 200 jobs, seeds 1 to 5, times scaled 1:100 ([raw](results/rivalbench.txt)).
@@ -114,34 +120,36 @@ answer: a key reused with other arguments is a client bug.
 
 Scenarios: **a** 10% drops and 20% lost responses; **b** two concurrent calls
 with one key; **c** an attempt timeout shorter than the handler for 30% of
-calls; **d1** a crash after the effect, with the tool's default store; **d2**
-the same with a durable store; **e** a key reused with other arguments; **f**
+calls; **d1** a crash after the effect, with the tool's default store
+(`MemoryStore` for the first three mcp-idempotency rows); **d2** the same with a
+store that outlives the crash, simulated for every row but the SQLite one; **e** a key reused with other arguments; **f**
 two tenants using the same key; **g** two intended, identical calls.
 
 | strategy | a | b | c | d1 | d2 | e | f | g |
 |---|---|---|---|---|---|---|---|---|
 | no retry | 165 false fail, 109 failed | 1000 dup | 300 false fail | 104 false fail | 104 false fail | clean | clean | clean |
 | blind retry | 222 dup | 1000 dup | 413 dup | 120 dup | 120 dup | clean | clean | clean |
-| mcp-resile (retry policy on writes) | 203 dup, 18 false fail | 1000 dup | 375 dup, 28 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
+| mcp-resile (retry policy on writes) | 205 dup, 16 false fail, 1 failed | 1000 dup | 373 dup, 29 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
 | **mcp-idempotency** (Scope by tenant, defaults) | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, TakeoverRerun | clean | clean | 300 unknown | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, SingleTenant on a shared server | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | 1000 wrong | clean |
-| ogdevhq/mcp-retry-safe | clean | clean | 411 dup, 1 false fail | 120 dup | 111 dup | 1000 refused | clean | clean |
-| tripl3tr3s, safest settings + keyed resend | clean | clean | 1 false fail, 299 unknown | 120 dup | 99 unknown | 1000 refused | clean | clean |
-| tripl3tr3s defaults + keyed resend | clean | clean | 412 dup, 1 false fail | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 315 unknown | 102 unknown | 102 unknown | 1000 refused | clean | clean |
+| ogdevhq/mcp-retry-safe | clean | clean | 413 dup | 120 dup | 111 dup | 1000 refused | clean | clean |
+| tripl3tr3s, safest settings + keyed resend | clean | clean | 300 unknown | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| tripl3tr3s defaults + keyed resend | clean | clean | 413 dup | 120 dup | 99 unknown | 1000 refused | clean | clean |
 | krish-shahh/mcp-idempotent + blind client | clean | clean | 300 false fail | 120 dup | 99 unknown | 1000 wrong | 1000 wrong | 1000 wrong |
 | oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 413 dup | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
-| finemcp cache + blind client | clean | clean | 412 dup, 1 false fail | 120 dup | 120 dup | clean | clean | 1000 wrong |
+| finemcp cache + blind client | clean | clean | 413 dup | 120 dup | 120 dup | clean | clean | 1000 wrong |
 
 ## Verdict
 
-**Where it is better.** With its defaults, mcp-idempotency is clean or honest in
-every scenario except d1. Only one modelled rival comes close: tripl3tr3s's
-store, and only with four non-default settings (an in-flight wait, "uncertain"
-on lease expiry, aborted runs not retryable, request verification) plus a
-client that the tool author writes. With its defaults that store duplicates 412
-times in scenario c. mcp-idempotency is also the only one of the six that ships
-both halves, client retry and server deduplication, as in-process middleware
+**Where it is better.** With its defaults and `sqlitestore`, mcp-idempotency is
+clean or honest in every scenario. With `MemoryStore` it is so in every one
+except d1. Only one modelled rival comes close: tripl3tr3s's store, and only
+with four non-default settings (an in-flight wait, "uncertain" on lease expiry,
+aborted runs not retryable, request verification), a durable store and a client
+that the tool author writes. With its defaults that store duplicates 413 times
+in scenario c. mcp-idempotency is also the only tool compared here that ships both halves, client retry and server deduplication, as in-process middleware
 for the official Go SDK, with a wire contract between them: error codes for
 in progress, conflict, outcome unknown, not started and result not kept, and a
 per-tool mark in tools/list. On top of that it gives each holder a fence and
@@ -151,13 +159,13 @@ for stores.
 **Where it is equal.** In scenarios a, b, e and g the careful rivals are as
 clean. Nothing here beats a tool that already deduplicates by a natural key.
 
-**Where it is worse.** Scenario d1: it ships only an in-memory store, so a
-process restart forgets every key, and a retry after a crash runs again.
-mcp-redoubt's on-disk store avoids those duplicates (at the price of reporting
-them as failures). A production server needs a durable `Store`, which this
-library leaves to the user; `storetest` checks one. And the default takeover
-policy reports some calls as outcome unknown that never acted (the crash table
-above).
+**Where it is worse.** `MemoryStore` forgets every key on a restart, so a retry
+after a crash runs again (d1), where mcp-redoubt's on-disk store does not.
+`sqlitestore` closes that gap at a price: two synced writes, about 8 ms a call
+here, and one machine, because SQLite's locks need a local disk. Replicas on
+several machines need a `Store` on a shared database, which this library leaves
+to the user; `storetest` checks one. And the default takeover policy reports
+some calls as outcome unknown that never acted (the crash table above).
 
 **What it does not promise.** At most one run per key, per scope, for as long
 as the key's record lives (`TTL`, 24 hours by default), when every replica
@@ -204,7 +212,10 @@ break it found. All 22 are kept in `regression_test.go`.
   as well as on seeds.
 - The volumes are small (1,000 to 5,000 calls per row). They show which
   failures a policy allows, not how often they happen in production.
-- Times in `rivalbench` are scaled 1:100 so the run takes minutes.
+- Times in `rivalbench` are scaled 1:100 so the run takes minutes. Disk writes
+  are not scaled, so the SQLite row waits for its disk 100 times longer,
+  relative to its timeouts, than a real server would.
+- Killing a process was tested. Cutting the power was not.
 
 ## Reproduce
 
@@ -214,5 +225,5 @@ go test -run TestCrashPoints -v .
 go run ./cmd/faultbench -orders 1000 -seeds 5
 go run ./cmd/faultbench -orders 600 -seeds 3 -drop 0 -lose 0 -slow 20ms -timeout 10ms
 go run ./cmd/rivalbench -seeds 5 -n 200
-go test -run '^$' -bench . .
+go test -run '^$' -bench . . ./sqlitestore
 ```

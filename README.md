@@ -22,7 +22,7 @@ server runs each key at most once, and when nobody can know whether a call
 acted, the caller is told exactly that, with the key to reconcile.
 
 **1,000 orders × 5 seeds, with dropped requests and lost responses:** blind
-retry charged 1,229 duplicates; mcp-idempotency charged none, and every order
+retry charged 1,230 duplicates; mcp-idempotency charged none, and every order
 succeeded.
 
 ```go
@@ -47,8 +47,10 @@ go get github.com/ashwingopalsamy/mcp-idempotency
   two writes. The effect happens exactly once only when the handler commits
   both together, or passes the key (`KeyFromContext`) or fence
   (`CallInfo.Fence`) to a backend that deduplicates.
-- **No durable store ships yet.** `MemoryStore` forgets everything on restart.
-  Production needs a `Store` on a shared database; `storetest` checks one.
+- **The store decides what survives a restart.** `MemoryStore` forgets every key.
+  `sqlitestore` keeps them in a SQLite file, for servers on one machine.
+  Replicas on several machines need a `Store` on a shared database;
+  `storetest` checks one.
 
 ## Measured
 
@@ -60,7 +62,7 @@ dropped, 20% of responses lost after the server ran the call:
 | strategy | succeeded | outcome unknown | other errors | duplicate charges |
 |---|---:|---:|---:|---:|
 | no retry | 72.1% | 0.0% | 27.9% | 0 |
-| blind retry | 100.0% | 0.0% | 0.0% | 1229 |
+| blind retry | 100.0% | 0.0% | 0.0% | 1230 |
 | keys, server without Dedupe | 72.1% | 27.9% | 0.0% | 0 |
 | keys + Dedupe | 100.0% | 0.0% | 0.0% | 0 |
 | blind retry, tool deduplicates by order id | 100.0% | 0.0% | 0.0% | 0 |
@@ -74,21 +76,29 @@ charged 4,200 duplicates in 1,800 orders and no retry reported 600 completed
 charges as failed; keys with `Dedupe` charged no duplicates and reported those
 calls as outcome unknown.
 
-Against models of six other MCP retry and dedupe tools, it is clean or honest
-in every scenario but one with its defaults. One rival
+In 1,000 calls with a simulated crash after the effect in one attempt in ten,
+retries repeated 120 effects with `MemoryStore`. With `sqlitestore` they
+repeated none, and 102 calls were reported as outcome unknown. A test also kills
+a real server process mid-call and checks the same on the file it leaves.
+
+The comparison with six other MCP retry and dedupe tools runs **models** of
+them: small Go versions of each policy, written from its source. Their own code
+was not run. Against those models, mcp-idempotency with `sqlitestore` is clean
+or honest in every scenario. One rival
 ([tripl3tr3s/mcp-tool-idempotency](https://github.com/tripl3tr3s/mcp-tool-idempotency))
-matches it with four non-default settings. It is worse than
-[oscarbol09/mcp-redoubt](https://github.com/oscarbol09/mcp-redoubt) after a
-process restart, because it ships no on-disk store.
+comes close with four non-default settings and a durable store.
 
 Overhead of retry and dedupe on a write over the in-memory transport: about
-36 µs and 95 allocations per call; a `MemoryStore` operation is about 1.4 µs.
+16 µs and 104 allocations per call with `MemoryStore`. `sqlitestore` adds about
+8 ms, two synced writes, on an Apple M4 Pro.
 
 ## Usage
 
 Server:
 
 ```go
+store, err := sqlitestore.Open("keys.db") // or idempotency.NewMemoryStore()
+
 srv := mcp.NewServer(impl, nil)
 mcp.AddTool(srv, &mcp.Tool{Name: "refund"}, refund)
 
@@ -208,12 +218,14 @@ Implement `Store` on your database and run the conformance suite:
 
 ```go
 func TestMyStore(t *testing.T) {
-	storetest.Run(t, func() idempotency.Store { return newMyStore(t) })
+	storetest.Run(t, func(t *testing.T) idempotency.Store { return newMyStore(t) })
 }
 ```
 
 Each key's operations must be linearizable, and a holder keeps its key past
-its lease until another call takes it over.
+its lease until another call takes it over. A `Complete` that returns an error
+should not have stored the result: `Dedupe` tries again, and would be told that
+another call took the key.
 
 ## Related work
 
@@ -230,5 +242,7 @@ the canonical JSON for fingerprints is [RFC 8785](https://www.rfc-editor.org/rfc
 
 ## Status
 
-Experimental. Tested with `go test -race ./...` on Go 1.25 and go-sdk v1.9.1.
+Experimental. Tested with `go test -race ./...` on Go 1.25 and 1.27 and go-sdk
+v1.9.1. The SQLite driver, `modernc.org/sqlite`, needs no cgo and is compiled in
+only if you import `sqlitestore`.
 No licence has been chosen yet.
