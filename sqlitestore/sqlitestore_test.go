@@ -52,7 +52,7 @@ func TestSharedFile(t *testing.T) {
 		for c := range callers {
 			wg.Go(func() {
 				key := fmt.Sprint("k", k)
-				r, err := stores[c%2].Acquire(t.Context(), key, "fp", time.Minute)
+				r, err := stores[c%2].Acquire(t.Context(), key, "fp", time.Minute, time.Hour)
 				if err != nil {
 					t.Error(err)
 					return
@@ -87,7 +87,7 @@ func TestFailedCompleteStoresNothing(t *testing.T) {
 		wg.Go(func() {
 			for i := range 40 {
 				key := fmt.Sprint(w, "-", i)
-				r, err := s.Acquire(bg, key, "fp", time.Minute)
+				r, err := s.Acquire(bg, key, "fp", time.Minute, time.Hour)
 				if err != nil {
 					t.Error(err)
 					return
@@ -98,7 +98,7 @@ func TestFailedCompleteStoresNothing(t *testing.T) {
 				if err == nil {
 					continue
 				}
-				if r, _ := s.Acquire(bg, key, "fp", time.Minute); r.State != idempotency.InFlight {
+				if r, _ := s.Acquire(bg, key, "fp", time.Minute, time.Hour); r.State != idempotency.InFlight {
 					t.Errorf("Complete failed with %v, yet the key is %v", err, r.State)
 				}
 			}
@@ -187,7 +187,7 @@ func BenchmarkStore(b *testing.B) {
 	for b.Loop() {
 		i++
 		key := fmt.Sprint("k", i)
-		r, err := s.Acquire(ctx, key, "fp", time.Minute)
+		r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -241,13 +241,16 @@ func hold(t *testing.T, path string, d time.Duration) {
 func TestWaitForLockEndsWithContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keys.db")
 	s := open(t, path)
-	r, err := s.Acquire(t.Context(), "held", "fp", time.Minute)
+	r, err := s.Acquire(t.Context(), "held", "fp", time.Minute, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hold(t, path, 2*time.Second)
 	for name, op := range map[string]func(context.Context) error{
-		"Acquire":  func(ctx context.Context) error { _, err := s.Acquire(ctx, "new", "fp", time.Minute); return err },
+		"Acquire": func(ctx context.Context) error {
+			_, err := s.Acquire(ctx, "new", "fp", time.Minute, time.Hour)
+			return err
+		},
 		"Extend":   func(ctx context.Context) error { return s.Extend(ctx, "held", r.Token, time.Minute) },
 		"Complete": func(ctx context.Context) error { return s.Complete(ctx, "held", r.Token, nil, time.Minute) },
 		"Release":  func(ctx context.Context) error { return s.Release(ctx, "held", r.Token) },
@@ -263,7 +266,7 @@ func TestWaitForLockEndsWithContext(t *testing.T) {
 		cancel()
 	}
 	// Whoever only waits for the holder needs no lock.
-	if got, err := s.Acquire(t.Context(), "held", "fp", time.Minute); err != nil || got.State != idempotency.InFlight {
+	if got, err := s.Acquire(t.Context(), "held", "fp", time.Minute, time.Hour); err != nil || got.State != idempotency.InFlight {
 		t.Errorf("duplicate: %+v, %v", got, err)
 	}
 }
@@ -273,7 +276,7 @@ func TestWaitForLockEndsWithContext(t *testing.T) {
 func TestTimesStartUnderLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keys.db")
 	s := open(t, path)
-	r, err := s.Acquire(t.Context(), "k", "fp", time.Minute)
+	r, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,14 +284,14 @@ func TestTimesStartUnderLock(t *testing.T) {
 	if err := s.Extend(t.Context(), "k", r.Token, 400*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Acquire(t.Context(), "k", "fp", time.Minute); err != nil || got.State != idempotency.InFlight {
+	if got, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour); err != nil || got.State != idempotency.InFlight {
 		t.Errorf("after Extend: %+v, %v", got, err)
 	}
 	hold(t, path, 600*time.Millisecond)
 	if err := s.Complete(t.Context(), "k", r.Token, []byte(`{}`), 400*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Acquire(t.Context(), "k", "fp", time.Minute); err != nil || got.State != idempotency.Done {
+	if got, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour); err != nil || got.State != idempotency.Done {
 		t.Errorf("after Complete: %+v, %v", got, err)
 	}
 }

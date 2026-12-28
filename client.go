@@ -245,7 +245,7 @@ func keyFor(ctx context.Context, p *mcp.CallToolParams) string {
 	if k, ok := ctx.Value(keyCtx).(string); ok && k != "" {
 		return k
 	}
-	return randomKey()
+	return NewKey()
 }
 
 // class is the client's reading of one attempt.
@@ -283,7 +283,7 @@ func (r *retrier) classify(res mcp.Result, err error) (class, time.Duration) {
 		switch we.Code {
 		case CodeInProgress:
 			return clsInProgress, retryAfter(we)
-		case CodeOutcomeUnknown:
+		case CodeOutcomeUnknown, CodeKeyExpired:
 			return clsServerUnknown, 0
 		case CodeNotStarted:
 			return clsNotStarted, retryAfter(we)
@@ -344,6 +344,9 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 		switch cls {
 		case clsServerUnknown:
 			reason = "interrupted on the server"
+			if we, ok := errors.AsType[*jsonrpc.Error](err); ok && we.Code == CodeKeyExpired {
+				reason = "key expired"
+			}
 		case clsInProgress:
 			retry = key != "" // the same key cannot run twice
 		case clsNotStarted:

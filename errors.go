@@ -9,14 +9,15 @@ import (
 // JSON-RPC error codes the server middleware returns. They sit in the
 // implementation-defined server range (-32000 to -32099) of JSON-RPC 2.0.
 const (
-	// CodeNotStarted means the server did not start the call: its
-	// idempotency store was unavailable or full. Nothing ran, so the call
-	// may be retried with the same key. The error data holds
-	// {"retryAfterMs": n}.
+	// CodeNotStarted means this call left nothing behind: the idempotency
+	// store was unavailable or full, so the call was not run, or it was
+	// [Transactional] and was rolled back. It may be retried with the same
+	// key. The error data holds {"retryAfterMs": n}.
 	CodeNotStarted = -32060
-	// CodeInProgress means another call with the same key is still running.
+	// CodeInProgress means the call with this key is not settled yet: it is
+	// still running, or the server is still finding out what became of it.
 	// The error data holds {"retryAfterMs": n}. Retrying with the same key
-	// is always safe.
+	// is always safe, and is how to learn the outcome.
 	CodeInProgress = -32061
 	// CodeKeyConflict means the key was used before with a different tool
 	// or different arguments. It is a client bug and is never retried.
@@ -28,9 +29,13 @@ const (
 	// new key.
 	CodeOutcomeUnknown = -32063
 	// CodeResultNotKept means an earlier call with this key ran to the end,
-	// but its result was too large to keep for replay. It is never retried:
+	// but its result was not kept for replay, mostly because it was too large. It is never retried:
 	// the call took effect, and running it again would act twice.
 	CodeResultNotKept = -32065
+	// CodeKeyExpired means the key is older than the server remembers, and
+	// there is no record of it. This call was not run. An earlier one with
+	// the key may have been, so it is never retried.
+	CodeKeyExpired = -32064
 )
 
 // ErrOutcomeUnknown matches every [*OutcomeUnknownError] with errors.Is.
@@ -48,8 +53,9 @@ type OutcomeUnknownError struct {
 	Elapsed  time.Duration
 	// Reason says why the client stopped: "not retryable", "attempts
 	// exhausted", "deadline", "connection closed", "interrupted on the
-	// server" or "earlier attempt unresolved": the last answer is an error
-	// that does not say what became of an attempt before it.
+	// server", "key expired" or "earlier attempt unresolved": the last
+	// answer is an error that does not say what became of an attempt before
+	// it.
 	Reason string
 	Err    error // the last error
 }

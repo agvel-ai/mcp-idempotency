@@ -195,17 +195,17 @@ func TestTTLExpiry(t *testing.T) {
 // default the retry learns that the outcome is unknown and nothing runs
 // again.
 func TestTakeOverAfterLeaseLapses(t *testing.T) {
-	for _, policy := range []TakeoverPolicy{TakeoverUnknown, TakeoverRerun} {
+	for _, policy := range []Effect{OneShot, Repeatable} {
 		h := newHarness()
 		store := NewMemoryStore()
 		now := time.Unix(1_800_000_000, 0)
 		var mu sync.Mutex
 		store.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 		cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{Lease: 10 * time.Second,
-			InFlightWait: 10 * time.Millisecond, Takeover: policy}})
+			InFlightWait: 10 * time.Millisecond, Effects: map[string]Effect{"charge": policy}}})
 		ctx := t.Context()
 		fp, _ := Fingerprint("charge", chargeArgs("o1"))
-		dead, _ := store.Acquire(ctx, "13:single-tenant|k1", fp, 10*time.Second)
+		dead, _ := store.Acquire(ctx, "13:single-tenant|k1", fp, 10*time.Second, time.Hour)
 		if dead.State != Acquired {
 			t.Fatal("setup")
 		}
@@ -217,7 +217,7 @@ func TestTakeOverAfterLeaseLapses(t *testing.T) {
 		mu.Unlock()
 		res, err := keyed(ctx, cs, "k1", chargeArgs("o1"))
 		switch policy {
-		case TakeoverUnknown:
+		case OneShot:
 			var we *jsonrpc.Error
 			if !errors.As(err, &we) || we.Code != CodeOutcomeUnknown || h.ledger.count("o1") != 0 {
 				t.Fatalf("unknown policy: err %v, charged %d", err, h.ledger.count("o1"))
@@ -226,7 +226,7 @@ func TestTakeOverAfterLeaseLapses(t *testing.T) {
 			if _, err := keyed(ctx, cs, "k1", chargeArgs("o1")); !errors.As(err, &we) || we.Code != CodeOutcomeUnknown {
 				t.Fatalf("second retry: %v", err)
 			}
-		case TakeoverRerun:
+		case Repeatable:
 			if err != nil || res.Meta[MetaStatus] != StatusExecuted {
 				t.Fatalf("rerun policy: res %v err %v", res, err)
 			}
@@ -518,7 +518,7 @@ func TestCancelledCallIsNotRunAgain(t *testing.T) {
 
 type failingStore struct{ Store }
 
-func (failingStore) Acquire(context.Context, string, string, time.Duration) (Record, error) {
+func (failingStore) Acquire(context.Context, string, string, time.Duration, time.Duration) (Record, error) {
 	return Record{}, errors.New("db down")
 }
 
@@ -543,7 +543,7 @@ func (stolenStore) Extend(context.Context, string, string, time.Duration) error 
 // When another call takes the key, the running handler is told to stop and
 // its caller is told the outcome is unknown, not "executed".
 func TestLeaseLossCancelsHandler(t *testing.T) {
-	mw := Dedupe(stolenStore{NewMemoryStore()}, DedupeOptions{Scope: SingleTenant, Lease: 15 * time.Millisecond})
+	mw := Dedupe(stolenStore{NewMemoryStore()}, DedupeOptions{Scope: SingleTenant, Effects: map[string]Effect{"x": Repeatable}, Lease: 15 * time.Millisecond})
 	var cause error
 	h := mw(func(ctx context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
 		select {

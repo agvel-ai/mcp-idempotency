@@ -273,10 +273,10 @@ func TestRT_LapsedLeasesNeverSwept(t *testing.T) {
 	now := time.Now()
 	s.setClock(func() time.Time { return now })
 	for i := range 10000 {
-		s.Acquire(t.Context(), fmt.Sprint("k", i), "fp", time.Second) // holder dies / Complete fails
+		s.Acquire(t.Context(), fmt.Sprint("k", i), "fp", time.Second, time.Hour) // holder dies / Complete fails
 	}
 	now = now.Add(30 * 24 * time.Hour)
-	s.Acquire(t.Context(), "trigger-sweep", "fp", time.Second)
+	s.Acquire(t.Context(), "trigger-sweep", "fp", time.Second, time.Hour)
 	if n := s.Len(); n > 1 {
 		t.Fatalf("UNBOUNDED GROWTH: %d dead-holder records still held 30 days later", n)
 	}
@@ -506,7 +506,7 @@ func TestRT_CompleteAfterLapseDropsResult(t *testing.T) {
 	s := NewMemoryStore()
 	now := time.Now()
 	s.setClock(func() time.Time { return now })
-	rec, _ := s.Acquire(t.Context(), "k", "fp", time.Second)
+	rec, _ := s.Acquire(t.Context(), "k", "fp", time.Second, time.Hour)
 	now = now.Add(time.Second) // exactly at the boundary, no contender
 	err := s.Complete(t.Context(), "k", rec.Token, []byte(`{}`), time.Hour)
 	if err != nil {

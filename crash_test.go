@@ -24,8 +24,8 @@ type deadProcessStore struct {
 	first string
 }
 
-func (s *deadProcessStore) Acquire(ctx context.Context, key, fp string, lease time.Duration) (Record, error) {
-	r, err := s.MemoryStore.Acquire(ctx, key, fp, lease)
+func (s *deadProcessStore) Acquire(ctx context.Context, key, fp string, lease, keep time.Duration) (Record, error) {
+	r, err := s.MemoryStore.Acquire(ctx, key, fp, lease, keep)
 	s.mu.Lock()
 	if s.first == "" && r.State == Acquired {
 		s.first = r.Token
@@ -75,22 +75,22 @@ func TestCrashPoints(t *testing.T) {
 	)
 	points := []string{"before-acquire", "after-acquire", "after-effect", "after-complete"}
 	var table []string
-	for _, policy := range []TakeoverPolicy{TakeoverUnknown, TakeoverRerun} {
+	for _, policy := range []Effect{OneShot, Repeatable} {
 		for _, kind := range []handlerKind{naive, keyed} {
 			for _, point := range points {
 				effects, told := crashOnce(t, policy, kind == keyed, point)
-				pname := map[TakeoverPolicy]string{TakeoverUnknown: "unknown", TakeoverRerun: "rerun"}[policy]
-				table = append(table, fmt.Sprintf("| %-7s | %-9s | %-14s | %d | %s |", pname, kind, point, effects, told))
+				pname := map[Effect]string{OneShot: "one-shot", Repeatable: "repeatable"}[policy]
+				table = append(table, fmt.Sprintf("| %-10s | %-9s | %-14s | %d | %s |", pname, kind, point, effects, told))
 
 				// Invariants. With the default policy nothing ever acts
 				// twice. With rerun, only a handler that is not key-aware
 				// can, and only when it died after acting.
 				dup := effects > 1
 				switch {
-				case policy == TakeoverUnknown && dup,
-					policy == TakeoverRerun && kind == keyed && dup:
+				case policy == OneShot && dup,
+					policy == Repeatable && kind == keyed && dup:
 					t.Errorf("%s/%s/%s: side effect ran %d times", pname, kind, point, effects)
-				case policy == TakeoverRerun && kind == naive && point == "after-effect" && !dup:
+				case policy == Repeatable && kind == naive && point == "after-effect" && !dup:
 					t.Errorf("rerun/naive/after-effect: want the documented duplicate, got %d effect(s)", effects)
 				}
 				if effects == 0 && told == "executed" {
@@ -99,10 +99,10 @@ func TestCrashPoints(t *testing.T) {
 			}
 		}
 	}
-	t.Log("\n| policy  | handler   | crash point    | effects | retry is told |\n" + strings.Join(table, "\n"))
+	t.Log("\n| effect     | handler   | crash point    | effects | retry is told |\n" + strings.Join(table, "\n"))
 }
 
-func crashOnce(t *testing.T, policy TakeoverPolicy, keyAware bool, point string) (effects int, told string) {
+func crashOnce(t *testing.T, policy Effect, keyAware bool, point string) (effects int, told string) {
 	t.Helper()
 	now := time.Unix(1_800_000_000, 0)
 	var clockMu sync.Mutex
@@ -130,7 +130,7 @@ func crashOnce(t *testing.T, policy TakeoverPolicy, keyAware bool, point string)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
 	}
 	mw := Dedupe(store, DedupeOptions{Scope: SingleTenant, Lease: 10 * time.Second,
-		InFlightWait: 10 * time.Millisecond, Takeover: policy})(handler)
+		InFlightWait: 10 * time.Millisecond, Effects: map[string]Effect{"charge": policy}})(handler)
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge",
 		Arguments: json.RawMessage(`{"order_id":"o1"}`), Meta: mcp.Meta{MetaKey: "k1"}}}
 	ctx := t.Context()

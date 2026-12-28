@@ -81,7 +81,7 @@ func BenchmarkMemoryStore(b *testing.B) {
 		for pb.Next() {
 			k := fmt.Sprintf("k%p-%d", pb, i)
 			i++
-			r, _ := s.Acquire(ctx, k, "fp", time.Minute)
+			r, _ := s.Acquire(ctx, k, "fp", time.Minute, time.Hour)
 			s.Complete(ctx, k, r.Token, []byte(`{}`), time.Minute)
 		}
 	})

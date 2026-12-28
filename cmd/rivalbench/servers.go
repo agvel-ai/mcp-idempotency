@@ -119,8 +119,8 @@ func (s *crashStore) isDead(tok string) bool {
 	return s.dead[tok]
 }
 
-func (s *crashStore) Acquire(ctx context.Context, key, fp string, lease time.Duration) (idempotency.Record, error) {
-	r, err := s.cur().Acquire(ctx, key, fp, lease)
+func (s *crashStore) Acquire(ctx context.Context, key, fp string, lease, keep time.Duration) (idempotency.Record, error) {
+	r, err := s.cur().Acquire(ctx, key, fp, lease, keep)
 	if err == nil && r.State == idempotency.Acquired {
 		s.mu.Lock()
 		s.holder[key] = r.Token
@@ -150,6 +150,14 @@ func (s *crashStore) Release(ctx context.Context, key, tok string) error {
 	return s.cur().Release(ctx, key, tok)
 }
 
+func (s *crashStore) Lookup(ctx context.Context, key string) (idempotency.Record, error) {
+	return s.cur().Lookup(ctx, key)
+}
+
+func (s *crashStore) Resolve(ctx context.Context, key string, old, res []byte, ttl time.Duration) error {
+	return s.cur().Resolve(ctx, key, old, res, ttl)
+}
+
 func (s *crashStore) crash(storeKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,7 +177,7 @@ func (s memCrashStore) Wait(key string) <-chan struct{} {
 
 // mcpretryServer is the library's own Dedupe with durations scaled 1:100.
 // scoped keys by tenant; otherwise all callers share SingleTenant.
-func mcpretryServer(scoped bool, takeover idempotency.TakeoverPolicy) serverFactory {
+func mcpretryServer(scoped bool, effect idempotency.Effect) serverFactory {
 	return func(env *serverEnv) mcp.Middleware {
 		cs := newCrashStore(idempotency.NewMemoryStore(), func(old idempotency.Store) idempotency.Store {
 			if env.sc.durable {
@@ -177,7 +185,7 @@ func mcpretryServer(scoped bool, takeover idempotency.TakeoverPolicy) serverFact
 			}
 			return idempotency.NewMemoryStore()
 		})
-		return dedupe(env, cs, memCrashStore{cs}, scoped, takeover)
+		return dedupe(env, cs, memCrashStore{cs}, scoped, effect)
 	}
 }
 
@@ -203,13 +211,13 @@ func sqliteServer(env *serverEnv) mcp.Middleware {
 		cs.cur().(*sqlitestore.Store).Close()
 		os.RemoveAll(dir)
 	}
-	return dedupe(env, cs, cs, true, idempotency.TakeoverUnknown)
+	return dedupe(env, cs, cs, true, idempotency.OneShot)
 }
 
 // dedupe installs Dedupe on store, which is cs or a wrapper of it.
-func dedupe(env *serverEnv, cs *crashStore, store idempotency.Store, scoped bool, takeover idempotency.TakeoverPolicy) mcp.Middleware {
+func dedupe(env *serverEnv, cs *crashStore, store idempotency.Store, scoped bool, effect idempotency.Effect) mcp.Middleware {
 	opts := idempotency.DedupeOptions{Lease: scaled(30 * time.Second), InFlightWait: scaled(5 * time.Second),
-		Scope: idempotency.SingleTenant, Takeover: takeover}
+		Scope: idempotency.SingleTenant, Effects: map[string]idempotency.Effect{"charge": effect}}
 	if scoped {
 		opts.Scope = func(_ context.Context, req *mcp.CallToolRequest) string { return tenantOf(req) }
 	}

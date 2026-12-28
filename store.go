@@ -6,6 +6,7 @@ import (
 	"container/heap"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"sync"
 	"time"
@@ -22,6 +23,11 @@ const (
 	InFlight
 	// Done: the call finished; Record.Result holds what to replay.
 	Done
+	// Lapsed: the key's holder let its lease run out. Only Lookup returns
+	// it; Acquire takes such a key over.
+	Lapsed
+	// Free: there is no record of the key. Only Lookup returns it.
+	Free
 )
 
 func (s State) String() string {
@@ -32,11 +38,15 @@ func (s State) String() string {
 		return "in-flight"
 	case Done:
 		return "done"
+	case Lapsed:
+		return "lapsed"
+	case Free:
+		return "free"
 	}
 	return "invalid"
 }
 
-// Record is what [Store.Acquire] reports about a key.
+// Record is what a [Store] reports about a key.
 type Record struct {
 	State State
 	// Fingerprint is the fingerprint stored with the key, which the
@@ -57,6 +67,11 @@ type Record struct {
 	// TakenOver, for Acquired, reports that the key was held by a caller
 	// whose lease lapsed before it finished. That caller may have acted.
 	TakenOver bool
+	// Vanished, if TakenOver, is the fence of that caller.
+	Vanished uint64
+	// Now, for Acquired, is the store's own time of the acquisition, by the
+	// clock it forgets keys by.
+	Now time.Time
 }
 
 // ErrNotHolder is returned by Extend, Complete and Release when the token no
@@ -86,14 +101,58 @@ type Store interface {
 	// free, or if its holder's lease lapsed and fingerprint matches
 	// (TakenOver). It returns InFlight while a lease is live and Done once
 	// a result is stored. It stores fingerprint only when the key is new.
-	Acquire(ctx context.Context, key, fingerprint string, lease time.Duration) (Record, error)
+	//
+	// keep is how long to remember the key after its lease lapses, so that a
+	// late retry still learns that the outcome is unknown.
+	Acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (Record, error)
 	// Extend renews the holder's lease.
+	// A lease of zero ends it now, so the next Acquire takes the key over.
 	Extend(ctx context.Context, key, token string, lease time.Duration) error
 	// Complete stores result for replay for ttl and ends the hold.
 	Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error
 	// Release ends the hold and forgets the key, so the next call runs.
 	Release(ctx context.Context, key, token string) error
+	// Lookup reports the key's state and changes nothing. Free means that no
+	// call holds the key either, not even in a transaction of a [TxStore].
+	Lookup(ctx context.Context, key string) (Record, error)
+	// Resolve replaces a stored result, only if it still equals old, and
+	// keeps the new one for ttl. A nil result forgets the key instead. It
+	// returns ErrNotHolder if old is not what is stored.
+	Resolve(ctx context.Context, key string, old, result []byte, ttl time.Duration) error
 }
+
+// TxStore is a [Store] in a SQL database that can also commit a call's record
+// and its effect together. [Transactional] tools need one.
+type TxStore interface {
+	Store
+	// Begin opens a transaction and claims the key inside it, as Acquire
+	// does. Tx is nil unless the state is Acquired. The transaction outlives
+	// ctx, which bounds only the wait for it. A holder that dies takes its
+	// transaction, and with it the claim, along: no lease has to lapse.
+	//
+	// lease bounds how long a holder may stall with the transaction open,
+	// if the database can tell. Commit keeps the result for keep.
+	Begin(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (Record, Tx, error)
+}
+
+// Tx is a claim on a key inside an open transaction. See [TxStore].
+type Tx interface {
+	// SQL is the transaction the tool writes through.
+	SQL() *sql.Tx
+	// Undo rolls back what the tool wrote and keeps the claim.
+	Undo(ctx context.Context) error
+	// Commit stores result and commits it with the tool's writes. It
+	// returns ErrRolledBack if nothing was committed for certain, and
+	// another error if that could not be found out.
+	Commit(ctx context.Context, result []byte) error
+	// Rollback undoes the tool's writes and the claim. It does nothing
+	// after Commit.
+	Rollback() error
+}
+
+// ErrRolledBack is returned by [Tx.Commit] when neither the result nor the
+// tool's writes were committed.
+var ErrRolledBack = errors.New("idempotency: transaction rolled back")
 
 // Waiter is an optional [Store] extension that lets duplicates wake as soon
 // as the holder finishes, instead of polling.
@@ -109,10 +168,6 @@ type MemoryStore struct {
 	// MaxEntries bounds the number of keys kept, live or done. Acquire
 	// returns [ErrStoreFull] past it. Zero means 1,000,000.
 	MaxEntries int
-	// LapsedRetention is how long a key whose holder vanished is kept
-	// after its lease lapsed, so a late retry still learns that the
-	// outcome is unknown instead of running again. Zero means 24 hours.
-	LapsedRetention time.Duration
 
 	mu      sync.Mutex
 	records map[string]*memRecord
@@ -126,6 +181,7 @@ type memRecord struct {
 	token       string
 	fence       uint64
 	until       time.Time // lease end while held, replay end once done
+	forget      time.Time // when the record may be dropped
 	result      []byte
 	done        bool
 	waitc       chan struct{}
@@ -148,18 +204,6 @@ func (s *MemoryStore) Len() int {
 	return len(s.records)
 }
 
-// forgetAt is when a record may be dropped.
-func (s *MemoryStore) forgetAt(r *memRecord) time.Time {
-	if r.done {
-		return r.until
-	}
-	ret := s.LapsedRetention
-	if ret <= 0 {
-		ret = 24 * time.Hour
-	}
-	return r.until.Add(ret)
-}
-
 // expireLocked drops records whose time is up. Each record has exactly one
 // heap entry; one that was extended is pushed back with its new time, so the
 // work is proportional to what expires.
@@ -169,8 +213,8 @@ func (s *MemoryStore) expireLocked(now time.Time) {
 		if s.records[e.key] != e.rec {
 			continue // replaced or released
 		}
-		if at := s.forgetAt(e.rec); now.Before(at) {
-			heap.Push(&s.exp, expiry{at: at, key: e.key, rec: e.rec})
+		if now.Before(e.rec.forget) {
+			heap.Push(&s.exp, expiry{at: e.rec.forget, key: e.key, rec: e.rec})
 			continue
 		}
 		if !e.rec.done {
@@ -181,16 +225,12 @@ func (s *MemoryStore) expireLocked(now time.Time) {
 }
 
 // Acquire implements [Store].
-func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease time.Duration) (Record, error) {
+func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease, keep time.Duration) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.expireLocked(now)
 	r := s.records[key]
-	if r != nil && r.done && !now.Before(r.until) {
-		delete(s.records, key) // past its replay window
-		r = nil
-	}
 	if r != nil && r.done {
 		return Record{State: Done, Fingerprint: r.fingerprint, Result: r.result}, nil
 	}
@@ -212,14 +252,19 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease 
 		token:       rand.Text(),
 		fence:       s.fence,
 		until:       now.Add(lease),
+		forget:      now.Add(lease).Add(keep),
 		waitc:       make(chan struct{}),
 	}
 	if s.records == nil {
 		s.records = map[string]*memRecord{}
 	}
 	s.records[key] = nr
-	heap.Push(&s.exp, expiry{at: s.forgetAt(nr), key: key, rec: nr})
-	return Record{State: Acquired, Fingerprint: fingerprint, Token: nr.token, Fence: nr.fence, TakenOver: r != nil}, nil
+	heap.Push(&s.exp, expiry{at: nr.forget, key: key, rec: nr})
+	rec := Record{State: Acquired, Fingerprint: fingerprint, Token: nr.token, Fence: nr.fence, Now: now}
+	if r != nil {
+		rec.TakenOver, rec.Vanished = true, r.fence
+	}
+	return rec, nil
 }
 
 func (s *MemoryStore) held(key, token string) (*memRecord, error) {
@@ -238,7 +283,13 @@ func (s *MemoryStore) Extend(_ context.Context, key, token string, lease time.Du
 	if err != nil {
 		return err
 	}
-	r.until = s.now().Add(lease)
+	end := s.now().Add(lease)
+	r.forget = r.forget.Add(end.Sub(r.until))
+	r.until = end
+	if lease <= 0 {
+		close(r.waitc) // wake those who wait: one of them can take over
+		r.waitc = make(chan struct{})
+	}
 	return nil
 }
 
@@ -253,12 +304,15 @@ func (s *MemoryStore) Complete(_ context.Context, key, token string, result []by
 	r.done = true
 	r.token = ""
 	r.result = bytes.Clone(result)
-	r.until = s.now().Add(ttl)
 	close(r.waitc)
-	// The heap entry still carries the older lapse time; push the
-	// replay deadline if it comes first.
-	heap.Push(&s.exp, expiry{at: r.until, key: key, rec: r})
+	s.keepUntilLocked(key, r, s.now().Add(ttl))
 	return nil
+}
+
+func (s *MemoryStore) keepUntilLocked(key string, r *memRecord, end time.Time) {
+	r.until, r.forget = end, end
+	// The heap entry the record already has may be due later.
+	heap.Push(&s.exp, expiry{at: end, key: key, rec: r})
 }
 
 // Release implements [Store].
@@ -271,6 +325,45 @@ func (s *MemoryStore) Release(_ context.Context, key, token string) error {
 	}
 	delete(s.records, key)
 	close(r.waitc)
+	return nil
+}
+
+// Lookup implements [Store].
+func (s *MemoryStore) Lookup(_ context.Context, key string) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.expireLocked(now)
+	r := s.records[key]
+	if r == nil {
+		return Record{State: Free}, nil
+	}
+	rec := Record{State: InFlight, Fingerprint: r.fingerprint}
+	switch {
+	case r.done:
+		rec.State, rec.Result = Done, r.result
+	case !now.Before(r.until):
+		rec.State = Lapsed
+	}
+	return rec, nil
+}
+
+// Resolve implements [Store].
+func (s *MemoryStore) Resolve(_ context.Context, key string, old, result []byte, ttl time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.expireLocked(now)
+	r := s.records[key]
+	if r == nil || !r.done || !bytes.Equal(r.result, old) {
+		return ErrNotHolder
+	}
+	if result == nil {
+		delete(s.records, key)
+		return nil
+	}
+	r.result = bytes.Clone(result)
+	s.keepUntilLocked(key, r, now.Add(ttl))
 	return nil
 }
 

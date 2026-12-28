@@ -16,10 +16,10 @@ func (s *MemoryStore) setClock(now func() time.Time) {
 
 func TestMemoryStoreZeroValue(t *testing.T) {
 	s := &MemoryStore{MaxEntries: 1}
-	if r, err := s.Acquire(t.Context(), "a", "fp", time.Minute); err != nil || r.State != Acquired {
+	if r, err := s.Acquire(t.Context(), "a", "fp", time.Minute, time.Hour); err != nil || r.State != Acquired {
 		t.Fatalf("record %+v, err %v", r, err)
 	}
-	if _, err := s.Acquire(t.Context(), "b", "fp", time.Minute); !errors.Is(err, ErrStoreFull) {
+	if _, err := s.Acquire(t.Context(), "b", "fp", time.Minute, time.Hour); !errors.Is(err, ErrStoreFull) {
 		t.Fatalf("err %v, want ErrStoreFull", err)
 	}
 }
@@ -27,11 +27,11 @@ func TestMemoryStoreZeroValue(t *testing.T) {
 func TestMemoryStoreLifecycle(t *testing.T) {
 	s := NewMemoryStore()
 	ctx := t.Context()
-	r, _ := s.Acquire(ctx, "k", "fp", time.Minute)
+	r, _ := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
 	if r.State != Acquired || r.Token == "" {
 		t.Fatalf("first acquire: %+v", r)
 	}
-	if r2, _ := s.Acquire(ctx, "k", "fp", time.Minute); r2.State != InFlight || r2.Token != "" {
+	if r2, _ := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour); r2.State != InFlight || r2.Token != "" {
 		t.Fatalf("second acquire: %+v", r2)
 	}
 	ch := s.Wait("k")
@@ -46,7 +46,7 @@ func TestMemoryStoreLifecycle(t *testing.T) {
 	default:
 		t.Fatal("waiters not woken on complete")
 	}
-	r3, _ := s.Acquire(ctx, "k", "other", time.Minute)
+	r3, _ := s.Acquire(ctx, "k", "other", time.Minute, time.Hour)
 	if r3.State != Done || string(r3.Result) != `{"ok":true}` || r3.Fingerprint != "fp" {
 		t.Fatalf("after complete: %+v", r3)
 	}
@@ -58,7 +58,7 @@ func TestMemoryStoreLifecycle(t *testing.T) {
 func TestMemoryStoreRelease(t *testing.T) {
 	s := NewMemoryStore()
 	ctx := t.Context()
-	r, _ := s.Acquire(ctx, "k", "fp", time.Minute)
+	r, _ := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
 	ch := s.Wait("k")
 	if err := s.Release(ctx, "k", r.Token); err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestMemoryStoreRelease(t *testing.T) {
 	if s.Len() != 0 {
 		t.Fatal("record kept after release")
 	}
-	if r2, _ := s.Acquire(ctx, "k", "fp2", time.Minute); r2.State != Acquired || r2.TakenOver {
+	if r2, _ := s.Acquire(ctx, "k", "fp2", time.Minute, time.Hour); r2.State != Acquired || r2.TakenOver {
 		t.Fatalf("reacquire: %+v", r2)
 	}
 }
@@ -77,10 +77,10 @@ func TestMemoryStoreTakeover(t *testing.T) {
 	now := time.Unix(0, 0)
 	s.setClock(func() time.Time { return now })
 	ctx := t.Context()
-	old, _ := s.Acquire(ctx, "k", "fp", time.Second)
+	old, _ := s.Acquire(ctx, "k", "fp", time.Second, time.Hour)
 	ch := s.Wait("k")
 	now = now.Add(2 * time.Second)
-	r, _ := s.Acquire(ctx, "k", "fp", time.Second)
+	r, _ := s.Acquire(ctx, "k", "fp", time.Second, time.Hour)
 	if r.State != Acquired || !r.TakenOver {
 		t.Fatalf("%+v", r)
 	}
@@ -99,11 +99,11 @@ func TestMemoryStoreSweep(t *testing.T) {
 	s.setClock(func() time.Time { return now })
 	ctx := t.Context()
 	for _, k := range []string{"a", "b", "c"} {
-		r, _ := s.Acquire(ctx, k, "fp", time.Minute)
+		r, _ := s.Acquire(ctx, k, "fp", time.Minute, time.Hour)
 		s.Complete(ctx, k, r.Token, nil, time.Minute)
 	}
 	now = now.Add(2 * time.Minute)
-	s.Acquire(ctx, "d", "fp", time.Minute)
+	s.Acquire(ctx, "d", "fp", time.Minute, time.Hour)
 	if s.Len() != 1 {
 		t.Fatalf("len %d after sweep, want 1", s.Len())
 	}
@@ -115,7 +115,7 @@ func TestMemoryStoreOneWinner(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 64 {
 		wg.Go(func() {
-			if r, _ := s.Acquire(t.Context(), "k", "fp", time.Minute); r.State == Acquired {
+			if r, _ := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour); r.State == Acquired {
 				won.Add(1)
 			}
 		})

@@ -37,9 +37,9 @@ func strategies() []strategy {
 		// db_write_* example): 3 attempts, full jitter 150ms..2s, no key. With
 		// no policy on the tool it is the "no retry" row.
 		{name: "mcp-resile (retry policy on writes)", client: blindClient(3, scaled(150*time.Millisecond), scaled(2*time.Second)), ownTimeout: true},
-		{name: "mcp-idempotency (Scope=tenant)", client: mcpretryClient(attempts), server: mcpretryServer(true, idempotency.TakeoverUnknown), ownTimeout: true},
-		{name: "mcp-idempotency (Scope=tenant, TakeoverRerun)", client: mcpretryClient(attempts), server: mcpretryServer(true, idempotency.TakeoverRerun), ownTimeout: true},
-		{name: "mcp-idempotency (SingleTenant on a shared server)", client: mcpretryClient(attempts), server: mcpretryServer(false, idempotency.TakeoverUnknown), ownTimeout: true},
+		{name: "mcp-idempotency (Scope=tenant)", client: mcpretryClient(attempts), server: mcpretryServer(true, idempotency.OneShot), ownTimeout: true},
+		{name: "mcp-idempotency (Scope=tenant, Repeatable)", client: mcpretryClient(attempts), server: mcpretryServer(true, idempotency.Repeatable), ownTimeout: true},
+		{name: "mcp-idempotency (SingleTenant on a shared server)", client: mcpretryClient(attempts), server: mcpretryServer(false, idempotency.OneShot), ownTimeout: true},
 		{name: "mcp-idempotency (Scope=tenant, SQLite file)", client: mcpretryClient(attempts), server: sqliteServer, ownTimeout: true},
 		{name: "ogdevhq/mcp-retry-safe", client: ogdevClient(attempts), server: ogdevServer, ownTimeout: true},
 		{name: "tripl3tr3s/mcp-tool-idempotency + keyed resend", client: keyedClient(attempts), server: t3Server(true), ownTimeout: true},

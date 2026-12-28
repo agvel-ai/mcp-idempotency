@@ -44,6 +44,11 @@ func Run(t *testing.T, newStore func(t *testing.T) idempotency.Store) {
 		{"ResultExpiresAfterTTL", resultExpires},
 		{"StoredResultIsACopy", storedResultIsACopy},
 		{"KeysAreBytes", keysAreBytes},
+		{"LapsedKeyIsForgottenAfterKeep", lapsedForgotten},
+		{"EndedLeaseIsTakenOver", endedLease},
+		{"LookupChangesNothing", lookup},
+		{"ResolveReplacesOnlyWhatItSaw", resolve},
+		{"AcquireTellsTheTime", tellsTime},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) { c.fn(t, newStore(t)) })
@@ -54,7 +59,7 @@ var ctx = context.Background()
 
 func mustAcquire(t *testing.T, s idempotency.Store, key, fp string) idempotency.Record {
 	t.Helper()
-	r, err := s.Acquire(ctx, key, fp, lease)
+	r, err := s.Acquire(ctx, key, fp, lease, time.Hour)
 	if err != nil {
 		t.Fatalf("Acquire(%q): %v", key, err)
 	}
@@ -69,7 +74,7 @@ func mustAcquire(t *testing.T, s idempotency.Store, key, fp string) idempotency.
 
 func expect(t *testing.T, s idempotency.Store, key, fp string, want idempotency.State) idempotency.Record {
 	t.Helper()
-	r, err := s.Acquire(ctx, key, fp, lease)
+	r, err := s.Acquire(ctx, key, fp, lease, time.Hour)
 	if err != nil {
 		t.Fatalf("Acquire(%q): %v", key, err)
 	}
@@ -197,7 +202,7 @@ func oneWinner(t *testing.T, s idempotency.Store) {
 	won := 0
 	for range n {
 		wg.Go(func() {
-			r, err := s.Acquire(ctx, "k", "fp", time.Minute)
+			r, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
 			if err != nil {
 				t.Error(err)
 				return
@@ -241,5 +246,105 @@ func storedResultIsACopy(t *testing.T, s idempotency.Store) {
 func keysAreBytes(t *testing.T, s idempotency.Store) {
 	for _, key := range []string{"k", "K", "k\x00", "k\x00a", "k ", "\xff", "\u00e9", "e\u0301", "'"} {
 		mustAcquire(t, s, key, "fp") // fails if it matches an earlier one
+	}
+}
+
+func state(t *testing.T, s idempotency.Store, key string, want idempotency.State) idempotency.Record {
+	t.Helper()
+	r, err := s.Lookup(ctx, key)
+	if err != nil {
+		t.Fatalf("Lookup(%q): %v", key, err)
+	}
+	if r.State != want {
+		t.Fatalf("Lookup(%q) = %v, want %v", key, r.State, want)
+	}
+	return r
+}
+
+func lapsedForgotten(t *testing.T, s idempotency.Store) {
+	r, err := s.Acquire(ctx, "k", "fp", lease, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Extending the lease must also move the time to forget the key.
+	time.Sleep(lease / 2)
+	if err := s.Extend(ctx, "k", r.Token, 4*lease); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * lease)
+	state(t, s, "k", idempotency.InFlight)
+	time.Sleep(4 * lease)
+	state(t, s, "k", idempotency.Free)
+	if n := mustAcquire(t, s, "k", "other"); n.TakenOver {
+		t.Fatal("a forgotten key reported a takeover")
+	}
+}
+
+func endedLease(t *testing.T, s idempotency.Store) {
+	old, err := s.Acquire(ctx, "k", "fp", time.Hour, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Extend(ctx, "k", old.Token, 0); err != nil {
+		t.Fatal(err)
+	}
+	state(t, s, "k", idempotency.Lapsed)
+	n := mustAcquire(t, s, "k", "fp")
+	if !n.TakenOver || n.Vanished != old.Fence {
+		t.Fatalf("record %+v, want a takeover from fence %d", n, old.Fence)
+	}
+}
+
+func lookup(t *testing.T, s idempotency.Store) {
+	state(t, s, "k", idempotency.Free)
+	r := mustAcquire(t, s, "k", "fp")
+	if l := state(t, s, "k", idempotency.InFlight); l.Fingerprint != "fp" || l.Token != "" {
+		t.Fatalf("record %+v", l)
+	}
+	time.Sleep(2 * lease)
+	state(t, s, "k", idempotency.Lapsed)
+	// Looking took nothing: the holder can still finish.
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{"ok":1}`), ttl); err != nil {
+		t.Fatal(err)
+	}
+	if l := state(t, s, "k", idempotency.Done); string(l.Result) != `{"ok":1}` || l.Fingerprint != "fp" {
+		t.Fatalf("record %+v", l)
+	}
+}
+
+func resolve(t *testing.T, s idempotency.Store) {
+	refused := func(key, old string) {
+		t.Helper()
+		if err := s.Resolve(ctx, key, []byte(old), []byte("new"), ttl); !errors.Is(err, idempotency.ErrNotHolder) {
+			t.Fatalf("Resolve(%q, %q): %v, want ErrNotHolder", key, old, err)
+		}
+	}
+	refused("k", "")
+	r := mustAcquire(t, s, "k", "fp")
+	refused("k", "")
+	if err := s.Complete(ctx, "k", r.Token, []byte("unknown"), ttl); err != nil {
+		t.Fatal(err)
+	}
+	refused("k", "other")
+	if err := s.Resolve(ctx, "k", []byte("unknown"), []byte("known"), ttl); err != nil {
+		t.Fatal(err)
+	}
+	if d := expect(t, s, "k", "fp", idempotency.Done); string(d.Result) != "known" {
+		t.Fatalf("result %q", d.Result)
+	}
+	refused("k", "unknown")
+	if err := s.Resolve(ctx, "k", []byte("known"), nil, ttl); err != nil {
+		t.Fatal(err)
+	}
+	state(t, s, "k", idempotency.Free)
+	mustAcquire(t, s, "k", "fp")
+}
+
+func tellsTime(t *testing.T, s idempotency.Store) {
+	a := mustAcquire(t, s, "a", "fp")
+	time.Sleep(lease)
+	b := mustAcquire(t, s, "b", "fp")
+	if d := b.Now.Sub(a.Now); d < lease/2 || d > time.Minute {
+		t.Fatalf("acquired at %v and %v, %v apart", a.Now, b.Now, lease)
 	}
 }

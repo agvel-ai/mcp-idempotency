@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency/internal/jcs"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -42,6 +44,7 @@ type ctxKey int
 const (
 	keyCtx ctxKey = iota
 	infoCtx
+	txCtx
 )
 
 // WithKey returns a context whose tools/call requests all carry key. Use a
@@ -61,11 +64,51 @@ func WithKey(ctx context.Context, key string) context.Context {
 // cannot act twice, while two steps that happen to send identical arguments
 // (two separate $5 refunds) keep separate keys. Name steps by intent, such
 // as "refund-1" and "refund-2", not by their arguments.
+//
+// If run was made with [NewKey], the step's key says when the run started, so
+// a server refuses it once it may have forgotten the step, instead of running
+// the step again. See [KeyTime].
 func StepKey(run, step string) string {
 	h := sha256.New()
 	writeField(h, run)
 	writeField(h, step)
-	return "mcpk_" + hex.EncodeToString(h.Sum(nil))[:32]
+	id := hex.EncodeToString(h.Sum(nil))[:32]
+	if made, ok := KeyTime(run); ok {
+		return timedKey(made, id)
+	}
+	return keyPrefix + id
+}
+
+const (
+	keyPrefix  = "mcpk_"
+	timeDigits = 12 // of hexadecimal, enough for 8,000 years of milliseconds
+)
+
+// NewKey returns a new random key that says when it was made. [Retry] makes
+// one for every call without a key. Make your own to keep it across a restart
+// of the agent, or to start a run for [StepKey].
+func NewKey() string {
+	var b [16]byte
+	rand.Read(b[:]) // never fails
+	return timedKey(time.Now(), hex.EncodeToString(b[:]))
+}
+
+func timedKey(made time.Time, id string) string {
+	return fmt.Sprintf("%s%0*x_%s", keyPrefix, timeDigits, made.UnixMilli(), id)
+}
+
+// KeyTime returns when a key from [NewKey] was made, by its maker's clock, or
+// the run of a [StepKey] was. ok is false for any other key.
+func KeyTime(key string) (made time.Time, ok bool) {
+	rest, ok := strings.CutPrefix(key, keyPrefix)
+	if !ok || len(rest) != timeDigits+1+32 || rest[timeDigits] != '_' {
+		return time.Time{}, false
+	}
+	ms, err := strconv.ParseUint(rest[:timeDigits], 16, 63)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(int64(ms)), true
 }
 
 // Fingerprint identifies a call's intent: the tool name and its canonical
@@ -136,12 +179,6 @@ func canonicalArgs(args any) ([]byte, error) {
 func writeField(h hash.Hash, s string) {
 	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(s))))
 	io.WriteString(h, s)
-}
-
-func randomKey() string {
-	var b [16]byte
-	rand.Read(b[:]) // never fails
-	return "mcpk_" + hex.EncodeToString(b[:])
 }
 
 // CallInfo describes a keyed call to a tool handler behind [Dedupe].

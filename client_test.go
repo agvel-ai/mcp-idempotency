@@ -455,11 +455,11 @@ type downAfter struct {
 	n atomic.Int64
 }
 
-func (s *downAfter) Acquire(ctx context.Context, key, fp string, lease time.Duration) (Record, error) {
+func (s *downAfter) Acquire(ctx context.Context, key, fp string, lease, keep time.Duration) (Record, error) {
 	if s.n.Add(-1) < 0 {
 		return Record{}, errors.New("db down")
 	}
-	return s.Store.Acquire(ctx, key, fp, lease)
+	return s.Store.Acquire(ctx, key, fp, lease, keep)
 }
 
 // The first attempt charges and its response is lost. An answer about the
@@ -519,7 +519,7 @@ func TestLateErrorDoesNotSettleEarlierAttempt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mem.Acquire(ctx, "13:single-tenant|k", fp, time.Minute); err != nil {
+		if _, err := mem.Acquire(ctx, "13:single-tenant|k", fp, time.Minute, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		_, err = cs.CallTool(WithKey(ctx, "k"), p)
