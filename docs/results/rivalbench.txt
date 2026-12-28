@@ -4,7 +4,7 @@
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | a: drop 10% + lose 20% | no retry | 1000 | 726 | 0 | 0 | 165 | 0 | 109 | 0 | 1.00 |
 | a: drop 10% + lose 20% | blind retry | 1000 | 1000 | 0 | 222 | 0 | 0 | 0 | 0 | 1.36 |
-| a: drop 10% + lose 20% | mcp-resile (retry policy on writes) | 1000 | 978 | 0 | 202 | 19 | 0 | 3 | 0 | 1.33 |
+| a: drop 10% + lose 20% | mcp-resile (retry policy on writes) | 1000 | 989 | 0 | 211 | 11 | 0 | 0 | 0 | 1.35 |
 | a: drop 10% + lose 20% | mcp-idempotency (Scope=tenant) | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
 | a: drop 10% + lose 20% | mcp-idempotency (Scope=tenant, Repeatable) | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
 | a: drop 10% + lose 20% | mcp-idempotency (SingleTenant on a shared server) | 1000 | 1000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.36 |
@@ -21,7 +21,7 @@
 | b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
 | b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant, Repeatable) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
 | b: concurrent duplicate, same key | mcp-idempotency (SingleTenant on a shared server) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
-| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant, SQLite file) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.19 |
+| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant, SQLite file) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
 | b: concurrent duplicate, same key | ogdevhq/mcp-retry-safe | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.50 |
 | b: concurrent duplicate, same key | tripl3tr3s/mcp-tool-idempotency + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
 | b: concurrent duplicate, same key | tripl3tr3s defaults + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
@@ -30,24 +30,24 @@
 | b: concurrent duplicate, same key | finemcp cache + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
 | c: attempt timeout < handler | no retry | 1000 | 700 | 0 | 0 | 300 | 0 | 0 | 0 | 1.00 |
 | c: attempt timeout < handler | blind retry | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
-| c: attempt timeout < handler | mcp-resile (retry policy on writes) | 1000 | 966 | 0 | 364 | 34 | 0 | 0 | 0 | 1.36 |
+| c: attempt timeout < handler | mcp-resile (retry policy on writes) | 1000 | 975 | 0 | 377 | 25 | 0 | 0 | 0 | 1.38 |
 | c: attempt timeout < handler | mcp-idempotency (Scope=tenant) | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
 | c: attempt timeout < handler | mcp-idempotency (Scope=tenant, Repeatable) | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
 | c: attempt timeout < handler | mcp-idempotency (SingleTenant on a shared server) | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
-| c: attempt timeout < handler | mcp-idempotency (Scope=tenant, SQLite file) | 1000 | 695 | 0 | 0 | 0 | 305 | 0 | 0 | 1.75 |
+| c: attempt timeout < handler | mcp-idempotency (Scope=tenant, SQLite file) | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
 | c: attempt timeout < handler | ogdevhq/mcp-retry-safe | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
-| c: attempt timeout < handler | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 700 | 0 | 0 | 1 | 299 | 0 | 0 | 1.30 |
-| c: attempt timeout < handler | tripl3tr3s defaults + keyed resend | 1000 | 998 | 0 | 411 | 2 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 700 | 0 | 0 | 0 | 300 | 0 | 0 | 1.30 |
+| c: attempt timeout < handler | tripl3tr3s defaults + keyed resend | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
 | c: attempt timeout < handler | krish-shahh/mcp-idempotent + blind client | 1000 | 700 | 0 | 0 | 300 | 0 | 0 | 0 | 3.10 |
-| c: attempt timeout < handler | oscarbol09/mcp-redoubt (replay) + blind client | 1000 | 999 | 0 | 412 | 1 | 0 | 0 | 0 | 1.41 |
-| c: attempt timeout < handler | finemcp cache + blind client | 1000 | 999 | 0 | 410 | 1 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | oscarbol09/mcp-redoubt (replay) + blind client | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
+| c: attempt timeout < handler | finemcp cache + blind client | 1000 | 1000 | 0 | 413 | 0 | 0 | 0 | 0 | 1.41 |
 | d1: crash after effect, default store | no retry | 1000 | 896 | 0 | 0 | 104 | 0 | 0 | 0 | 1.00 |
 | d1: crash after effect, default store | blind retry | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
 | d1: crash after effect, default store | mcp-resile (retry policy on writes) | 1000 | 996 | 0 | 116 | 4 | 0 | 0 | 0 | 1.12 |
 | d1: crash after effect, default store | mcp-idempotency (Scope=tenant) | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
 | d1: crash after effect, default store | mcp-idempotency (Scope=tenant, Repeatable) | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
 | d1: crash after effect, default store | mcp-idempotency (SingleTenant on a shared server) | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
-| d1: crash after effect, default store | mcp-idempotency (Scope=tenant, SQLite file) | 1000 | 897 | 0 | 0 | 0 | 103 | 0 | 0 | 1.39 |
+| d1: crash after effect, default store | mcp-idempotency (Scope=tenant, SQLite file) | 1000 | 898 | 0 | 0 | 0 | 102 | 0 | 0 | 1.43 |
 | d1: crash after effect, default store | ogdevhq/mcp-retry-safe | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
 | d1: crash after effect, default store | tripl3tr3s/mcp-tool-idempotency + keyed resend | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |
 | d1: crash after effect, default store | tripl3tr3s defaults + keyed resend | 1000 | 1000 | 0 | 120 | 0 | 0 | 0 | 0 | 1.12 |

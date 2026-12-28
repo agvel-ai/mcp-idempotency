@@ -194,17 +194,17 @@ two tenants using the same key; **g** two intended, identical calls.
 |---|---|---|---|---|---|---|---|---|
 | no retry | 165 false fail, 109 failed | 1000 dup | 300 false fail | 104 false fail | 104 false fail | clean | clean | clean |
 | blind retry | 222 dup | 1000 dup | 413 dup | 120 dup | 120 dup | clean | clean | clean |
-| mcp-resile (retry policy on writes) | 202 dup, 19 false fail, 3 failed | 1000 dup | 364 dup, 34 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
+| mcp-resile (retry policy on writes) | 211 dup, 11 false fail | 1000 dup | 377 dup, 25 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
 | **mcp-idempotency** (Scope by tenant, defaults) | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, `Repeatable` with a tool that is not | clean | clean | 413 dup | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, SingleTenant on a shared server | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | 1000 wrong | clean |
-| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 305 unknown | 103 unknown | 102 unknown | 1000 refused | clean | clean |
+| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 300 unknown | 102 unknown | 102 unknown | 1000 refused | clean | clean |
 | ogdevhq/mcp-retry-safe | clean | clean | 413 dup | 120 dup | 111 dup | 1000 refused | clean | clean |
-| tripl3tr3s, safest settings + keyed resend | clean | clean | 1 false fail, 299 unknown | 120 dup | 99 unknown | 1000 refused | clean | clean |
-| tripl3tr3s defaults + keyed resend | clean | clean | 411 dup, 2 false fail | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| tripl3tr3s, safest settings + keyed resend | clean | clean | 300 unknown | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| tripl3tr3s defaults + keyed resend | clean | clean | 413 dup | 120 dup | 99 unknown | 1000 refused | clean | clean |
 | krish-shahh/mcp-idempotent + blind client | clean | clean | 300 false fail | 120 dup | 99 unknown | 1000 wrong | 1000 wrong | 1000 wrong |
-| oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 412 dup, 1 false fail | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
-| finemcp cache + blind client | clean | clean | 410 dup, 1 false fail | 120 dup | 120 dup | clean | clean | 1000 wrong |
+| oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 413 dup | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
+| finemcp cache + blind client | clean | clean | 413 dup | 120 dup | 120 dup | clean | clean | 1000 wrong |
 
 ### Beside the two closest projects
 
