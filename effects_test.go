@@ -618,7 +618,7 @@ func TestLateFinish(t *testing.T) {
 func expireHold(t *testing.T, s *MemoryStore, key string) {
 	t.Helper()
 	s.mu.Lock()
-	token := s.records[key].token
+	token := s.records[key].token()
 	s.mu.Unlock()
 	if err := s.Extend(t.Context(), key, token, 0); err != nil {
 		t.Fatal(err)
@@ -691,11 +691,11 @@ func TestOldKeyIsNotRunAgain(t *testing.T) {
 func TestRequireTimedKeys(t *testing.T) {
 	s := NewMemoryStore()
 	d := &direct{t: t, store: s, tool: func(context.Context) (mcp.Result, error) { return textResult("ok"), nil }}
-	ahead := timedKey(time.Now().Add(time.Hour), strings.Repeat("0", 32))
+	ahead := timedKey(time.Now().Add(time.Hour), [16]byte{})
 	res, err := d.call(ahead)
 	wantStatus(t, res, err, StatusExecuted) // tolerated by default
 	d.opts.RequireTimedKeys = true
-	for _, key := range []string{"k", StepKey("run", "1"), timedKey(time.Now().Add(time.Hour), strings.Repeat("1", 32))} {
+	for _, key := range []string{"k", StepKey("run", "1"), timedKey(time.Now().Add(time.Hour), [16]byte{1})} {
 		_, err := d.call(key)
 		wantCode(t, err, jsonrpc.CodeInvalidParams)
 	}

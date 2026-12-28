@@ -2,8 +2,19 @@ package jcs
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
 	"math"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf16"
 )
 
 // Number cases from RFC 8785 appendix B and the ECMAScript rules it cites.
@@ -91,37 +102,112 @@ func TestMarshalStableAcrossMapOrder(t *testing.T) {
 	}
 }
 
-func FuzzTransformIdempotent(f *testing.F) {
-	for _, s := range []string{`{"a":1}`, `[1.5e300,"x",null]`, `{"b":{"c":[true]}}`, `0.1`} {
+// reference does what Transform does, by way of the values. It is slow and easy
+// to check.
+func reference(data []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data")
+	}
+	return refAppend(nil, v)
+}
+
+func refAppend(out []byte, v any) (_ []byte, err error) {
+	switch x := v.(type) {
+	case nil:
+		return append(out, "null"...), nil
+	case bool:
+		return strconv.AppendBool(out, x), nil
+	case string:
+		return appendString(out, []byte(x)), nil
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil {
+			return nil, err
+		}
+		if r, ok := new(big.Rat).SetString(string(x)); ok && r.IsInt() && math.Abs(f) >= maxExact {
+			return append(out, r.Num().String()...), nil
+		}
+		s, err := FormatNumber(f)
+		return append(out, s...), err
+	case []any:
+		out = append(out, '[')
+		for i, e := range x {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			if out, err = refAppend(out, e); err != nil {
+				return nil, err
+			}
+		}
+		return append(out, ']'), nil
+	case map[string]any:
+		out = append(out, '{')
+		for i, k := range slices.SortedFunc(maps.Keys(x), func(a, b string) int {
+			return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+		}) {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = append(appendString(out, []byte(k)), ':')
+			if out, err = refAppend(out, x[k]); err != nil {
+				return nil, err
+			}
+		}
+		return append(out, '}'), nil
+	}
+	return nil, fmt.Errorf("unexpected type %T", v)
+}
+
+func FuzzTransform(f *testing.F) {
+	for _, s := range []string{
+		`{"a":1}`, `[1.5e300,"x",null]`, `{"b":{"c":[true]}}`, `0.1`, ` {"b" : 1 , "a":{"z":[ ],"y":{ }}, "b":[{"q":-0}]} `,
+		`{"\u0061":1,"a":2,"\ud83d\ude00":3,"\ue000":4,"\ud800":5,"\"":6}`, "{\"\U00010000\":1,\"\ue000\":2,\"\ud7ff\":3}",
+		"[\"\xff\",{\"\xfe\":1,\"\ufffd\":2}]", `[-1,12345678901234567890,1e400]`, `[[],{},[[{}]],"\\","\\\"",{"a":[{"b":{}}],"":0}]`,
+		`[9007199254740993,1E2,-0.0,123456789012345,1234567890123456]`, `{"a":1`, `{} {}`, `1 `, "\"\u007f\u2028\"",
+	} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		once, err := Transform(data)
-		if err != nil {
-			return
-		}
-		twice, err := Transform(once)
-		if err != nil {
-			t.Fatalf("canonical output %s does not parse: %v", once, err)
-		}
-		if string(once) != string(twice) {
-			t.Fatalf("not idempotent: %s -> %s", once, twice)
+		got, err := Transform(data)
+		want, wantErr := reference(data)
+		if (err == nil) != (wantErr == nil) || !bytes.Equal(got, want) {
+			t.Fatalf("Transform(%q) = %q, %v, want %q, %v", data, got, err, want, wantErr)
 		}
 	})
 }
 
+// Skipping and sorting must not cost the square of the nesting.
+func TestDeepNesting(t *testing.T) {
+	const depth = 9000
+	in := strings.Repeat(`{"b":`, depth) + `"` + strings.Repeat("x", 1<<20) + `"` + strings.Repeat(`,"a":0}`, depth)
+	began := time.Now()
+	got, err := Transform([]byte(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(began); d > time.Second {
+		t.Errorf("took %v", d)
+	}
+	if want := strings.Repeat(`{"a":0,"b":`, depth); !strings.HasPrefix(string(got), want) || len(got) != len(in) {
+		t.Error("wrong result")
+	}
+}
+
 func TestStringEscapes(t *testing.T) {
 	in := "a\"b\\c\b\f\n\r\t\x01\x1f é € 😀   � end"
-	var buf bytes.Buffer
-	writeString(&buf, in)
+	got := string(appendString(nil, []byte(in)))
 	want := `"a\"b\\c\b\f\n\r\t\u0001\u001f é € 😀 ` + "  � end\""
-	if buf.String() != want {
-		t.Fatalf("got  %s\nwant %s", buf.String(), want)
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
 	}
-	buf.Reset()
-	writeString(&buf, "x\xffy")
-	if buf.String() != "\"x�y\"" {
-		t.Fatalf("invalid utf-8: %q", buf.String())
+	if got := string(appendString(nil, []byte("x\xffy"))); got != "\"x�y\"" {
+		t.Fatalf("invalid utf-8: %q", got)
 	}
 }
 

@@ -1,6 +1,7 @@
 package idempotency
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -60,7 +61,7 @@ func BenchmarkReplay(b *testing.B) {
 
 func BenchmarkFingerprint(b *testing.B) {
 	for _, n := range []int{0, 1 << 10, 16 << 10} {
-		args := map[string]any{"order_id": "o1", "amount_minor": 1250, "note": strings.Repeat("x", n)}
+		args := json.RawMessage(fmt.Sprintf(`{"order_id":"o1","amount_minor":1250,"note":%q}`, strings.Repeat("x", n)))
 		b.Run(fmt.Sprintf("note=%dB", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {

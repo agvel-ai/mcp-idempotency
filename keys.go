@@ -8,8 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"hash"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -76,14 +74,12 @@ func WithKey(ctx context.Context, key string) context.Context {
 // a server refuses it once it may have forgotten the step, instead of running
 // the step again. See [KeyTime].
 func StepKey(run, step string) string {
-	h := sha256.New()
-	writeField(h, run)
-	writeField(h, step)
-	id := hex.EncodeToString(h.Sum(nil))[:32]
+	sum := sha256.Sum256(appendField(appendField(nil, run), step))
+	id := [16]byte(sum[:])
 	if made, ok := KeyTime(run); ok {
 		return timedKey(made, id)
 	}
-	return keyPrefix + id
+	return keyPrefix + hex.EncodeToString(id[:])
 }
 
 const (
@@ -95,13 +91,20 @@ const (
 // one for every call without a key. Make your own to keep it across a restart
 // of the agent, or to start a run for [StepKey].
 func NewKey() string {
-	var b [16]byte
-	rand.Read(b[:]) // never fails
-	return timedKey(time.Now(), hex.EncodeToString(b[:]))
+	var id [16]byte
+	rand.Read(id[:]) // never fails
+	return timedKey(time.Now(), id)
 }
 
-func timedKey(made time.Time, id string) string {
-	return fmt.Sprintf("%s%0*x_%s", keyPrefix, timeDigits, made.UnixMilli(), id)
+func timedKey(made time.Time, id [16]byte) string {
+	var ms [8]byte
+	binary.BigEndian.PutUint64(ms[:], uint64(made.UnixMilli()))
+	var b [len(keyPrefix) + timeDigits + 1 + 2*len(id)]byte
+	n := copy(b[:], keyPrefix)
+	n += hex.Encode(b[n:], ms[len(ms)-timeDigits/2:])
+	b[n] = '_'
+	hex.Encode(b[n+1:], id[:])
+	return string(b[:])
 }
 
 // KeyTime returns when a key from [NewKey] was made, by its maker's clock, or
@@ -122,14 +125,29 @@ func KeyTime(key string) (made time.Time, ok bool) {
 // arguments. The server stores it with a key and rejects a later call that
 // reuses the key with another fingerprint.
 func Fingerprint(tool string, args any) (string, error) {
-	canon, err := canonicalArgs(args)
+	raw, err := rawArgs(args)
 	if err != nil {
 		return "", err
 	}
-	h := sha256.New()
-	writeField(h, tool)
-	h.Write(canon)
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return sumCall(tool, raw)
+}
+
+// sumCall hashes a string and the canonical form of some arguments.
+func sumCall(s string, args []byte) (string, error) {
+	b := make([]byte, 0, 8+len(s)+len(args)) // the canonical form is hardly ever longer
+	b, err := jcs.Append(appendField(b, s), args)
+	if err != nil {
+		return "", err
+	}
+	return hexSum(b), nil
+}
+
+// hexSum returns the SHA-256 of b in hexadecimal.
+func hexSum(b []byte) string {
+	sum := sha256.Sum256(b)
+	var out [2 * sha256.Size]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }
 
 // callFingerprint extends Fingerprint with the continuation state of an
@@ -141,14 +159,12 @@ func callFingerprint(p *mcp.CallToolParamsRaw) (string, error) {
 	if err != nil || (p.RequestState == "" && len(p.InputResponses) == 0) {
 		return fp, err
 	}
-	ir, err := canonicalArgs(p.InputResponses)
+	raw, err := rawArgs(p.InputResponses)
 	if err != nil {
 		return "", err
 	}
-	h := sha256.New()
-	writeField(h, p.RequestState)
-	h.Write(ir)
-	return fp + "/" + hex.EncodeToString(h.Sum(nil)), nil
+	state, err := sumCall(p.RequestState, raw)
+	return fp + "/" + state, err
 }
 
 // fingerprintMatches reports whether an incoming call may use a key stored
@@ -158,34 +174,27 @@ func fingerprintMatches(stored, incoming string) bool {
 	return stored == incoming || (!strings.Contains(incoming, "/") && strings.HasPrefix(stored, incoming+"/"))
 }
 
-func canonicalArgs(args any) ([]byte, error) {
-	var raw []byte
+// rawArgs returns a call's arguments as JSON. None at all count as {}.
+func rawArgs(args any) (raw []byte, err error) {
 	switch a := args.(type) {
 	case nil:
-		raw = []byte("{}")
 	case json.RawMessage:
 		raw = a
-		if len(raw) == 0 {
-			raw = []byte("{}")
-		}
 	default:
-		b, err := json.Marshal(a)
-		if err != nil {
+		if raw, err = json.Marshal(a); err != nil {
 			return nil, fmt.Errorf("idempotency: marshal arguments: %w", err)
 		}
-		raw = b
 	}
-	if string(raw) == "null" {
-		raw = []byte("{}")
+	if len(raw) == 0 || string(raw) == "null" {
+		return []byte("{}"), nil
 	}
-	return jcs.Transform(raw)
+	return raw, nil
 }
 
-// writeField writes s with a length prefix, so ("ab","c") and ("a","bc")
-// hash differently.
-func writeField(h hash.Hash, s string) {
-	h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(s))))
-	io.WriteString(h, s)
+// appendField appends s with a length prefix, so ("ab","c") and ("a","bc") hash
+// differently.
+func appendField(b []byte, s string) []byte {
+	return append(binary.LittleEndian.AppendUint64(b, uint64(len(s))), s...)
 }
 
 // CallInfo describes a keyed call to a tool handler behind [Dedupe].
