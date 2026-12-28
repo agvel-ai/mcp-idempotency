@@ -401,6 +401,11 @@ vanished before are treated by the new one.
   8 in [this run](results/rivalbench-busy.txt), and more in another.
 - Killing a server was tested. Cutting the power was not, and neither was failing over
   a PostgreSQL cluster.
+- Go 1.26 and 1.27 can freeze a server that reads its requests from stdin for up to a
+  minute, with or without this library ([golang/go#81759](https://github.com/golang/go/issues/81759)).
+  It happened once in the speed comparison. A client that gives up and retries with the
+  same key is still safe. The fix is in Go's main branch, and had not reached 1.26.12 or
+  1.27.5.
 
 ## Reproduce
 
