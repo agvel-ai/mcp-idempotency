@@ -1,7 +1,6 @@
 package idempotency
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -28,7 +27,7 @@ func BenchmarkCall(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			h := newHarness()
 			cs := h.connect(b, c.s)
-			ctx := context.Background()
+			ctx := b.Context()
 			b.ReportAllocs()
 			i := 0
 			for b.Loop() {
@@ -48,7 +47,7 @@ func BenchmarkCall(b *testing.B) {
 func BenchmarkReplay(b *testing.B) {
 	h := newHarness()
 	cs := h.connect(b, setup{dedupe: true})
-	ctx := context.Background()
+	ctx := b.Context()
 	p := &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1"), Meta: mcp.Meta{MetaKey: "k"}}
 	cs.CallTool(ctx, p)
 	b.ReportAllocs()
@@ -75,7 +74,7 @@ func BenchmarkFingerprint(b *testing.B) {
 
 func BenchmarkMemoryStore(b *testing.B) {
 	s := NewMemoryStore()
-	ctx := context.Background()
+	ctx := b.Context()
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0

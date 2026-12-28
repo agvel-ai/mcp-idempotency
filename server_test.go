@@ -169,7 +169,7 @@ func TestTTLExpiry(t *testing.T) {
 	store := NewMemoryStore()
 	now := time.Unix(1_800_000_000, 0)
 	var mu sync.Mutex
-	store.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	store.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 	cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{TTL: time.Hour}})
 	ctx := context.Background()
 	keyed(ctx, cs, "k1", chargeArgs("o1"))
@@ -199,7 +199,7 @@ func TestTakeOverAfterLeaseLapses(t *testing.T) {
 		store := NewMemoryStore()
 		now := time.Unix(1_800_000_000, 0)
 		var mu sync.Mutex
-		store.SetClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+		store.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 		cs := h.connect(t, setup{dedupe: true, store: store, dopts: DedupeOptions{Lease: 10 * time.Second,
 			InFlightWait: 10 * time.Millisecond, Takeover: policy}})
 		ctx := context.Background()

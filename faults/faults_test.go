@@ -63,7 +63,7 @@ func TestOnlyAndOtherMethods(t *testing.T) {
 	}
 	in2 := New(Rates{Drop: 1}, 1)
 	h := in2.Middleware()(func(context.Context, string, mcp.Request) (mcp.Result, error) { return nil, nil })
-	if _, err := h(context.Background(), "tools/list", nil); err != nil {
+	if _, err := h(t.Context(), "tools/list", nil); err != nil {
 		t.Fatal("non-call method was faulted")
 	}
 }

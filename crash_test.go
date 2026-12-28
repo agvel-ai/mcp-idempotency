@@ -107,7 +107,7 @@ func crashOnce(t *testing.T, policy TakeoverPolicy, keyAware bool, point string)
 	now := time.Unix(1_800_000_000, 0)
 	var clockMu sync.Mutex
 	mem := NewMemoryStore()
-	mem.SetClock(func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now })
+	mem.setClock(func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now })
 	store := &deadProcessStore{MemoryStore: mem}
 
 	var downstream sync.Map // key -> struct{}, for the key-aware handler
@@ -133,7 +133,7 @@ func crashOnce(t *testing.T, policy TakeoverPolicy, keyAware bool, point string)
 		InFlightWait: 10 * time.Millisecond, Takeover: policy})(handler)
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge",
 		Arguments: json.RawMessage(`{"order_id":"o1"}`), Meta: mcp.Meta{MetaKey: "k1"}}}
-	ctx := context.Background()
+	ctx := t.Context()
 
 	switch point {
 	case "before-acquire":

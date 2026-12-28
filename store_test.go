@@ -1,7 +1,6 @@
 package idempotency
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -9,9 +8,25 @@ import (
 	"time"
 )
 
+func (s *MemoryStore) setClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clock = now
+}
+
+func TestMemoryStoreZeroValue(t *testing.T) {
+	s := &MemoryStore{MaxEntries: 1}
+	if r, err := s.Acquire(t.Context(), "a", "fp", time.Minute); err != nil || r.State != Acquired {
+		t.Fatalf("record %+v, err %v", r, err)
+	}
+	if _, err := s.Acquire(t.Context(), "b", "fp", time.Minute); !errors.Is(err, ErrStoreFull) {
+		t.Fatalf("err %v, want ErrStoreFull", err)
+	}
+}
+
 func TestMemoryStoreLifecycle(t *testing.T) {
 	s := NewMemoryStore()
-	ctx := context.Background()
+	ctx := t.Context()
 	r, _ := s.Acquire(ctx, "k", "fp", time.Minute)
 	if r.State != Acquired || r.Token == "" {
 		t.Fatalf("first acquire: %+v", r)
@@ -42,7 +57,7 @@ func TestMemoryStoreLifecycle(t *testing.T) {
 
 func TestMemoryStoreRelease(t *testing.T) {
 	s := NewMemoryStore()
-	ctx := context.Background()
+	ctx := t.Context()
 	r, _ := s.Acquire(ctx, "k", "fp", time.Minute)
 	ch := s.Wait("k")
 	if err := s.Release(ctx, "k", r.Token); err != nil {
@@ -60,8 +75,8 @@ func TestMemoryStoreRelease(t *testing.T) {
 func TestMemoryStoreTakeover(t *testing.T) {
 	s := NewMemoryStore()
 	now := time.Unix(0, 0)
-	s.SetClock(func() time.Time { return now })
-	ctx := context.Background()
+	s.setClock(func() time.Time { return now })
+	ctx := t.Context()
 	old, _ := s.Acquire(ctx, "k", "fp", time.Second)
 	ch := s.Wait("k")
 	now = now.Add(2 * time.Second)
@@ -81,8 +96,8 @@ func TestMemoryStoreTakeover(t *testing.T) {
 func TestMemoryStoreSweep(t *testing.T) {
 	s := NewMemoryStore()
 	now := time.Unix(0, 0)
-	s.SetClock(func() time.Time { return now })
-	ctx := context.Background()
+	s.setClock(func() time.Time { return now })
+	ctx := t.Context()
 	for _, k := range []string{"a", "b", "c"} {
 		r, _ := s.Acquire(ctx, k, "fp", time.Minute)
 		s.Complete(ctx, k, r.Token, nil, time.Minute)
@@ -100,7 +115,7 @@ func TestMemoryStoreOneWinner(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 64 {
 		wg.Go(func() {
-			if r, _ := s.Acquire(context.Background(), "k", "fp", time.Minute); r.State == Acquired {
+			if r, _ := s.Acquire(t.Context(), "k", "fp", time.Minute); r.State == Acquired {
 				won.Add(1)
 			}
 		})

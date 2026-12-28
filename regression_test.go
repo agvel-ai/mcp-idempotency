@@ -27,7 +27,7 @@ var rtReq = func(key string, args string) *mcp.CallToolRequest {
 func rtPair(t testing.TB, srv *mcp.Server, mws ...mcp.Middleware) *mcp.ClientSession {
 	t.Helper()
 	ct, st := mcp.NewInMemoryTransports()
-	ctx := context.Background()
+	ctx := t.Context()
 	ss, err := srv.Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestRT_LeaseLapseDoubleExecution(t *testing.T) {
 	for i := range 2 {
 		wg.Go(func() {
 			time.Sleep(time.Duration(i) * 100 * time.Millisecond)
-			res, err := h(context.Background(), "tools/call", rtReq("k", `{}`))
+			res, err := h(t.Context(), "tools/call", rtReq("k", `{}`))
 			if err != nil {
 				out[i] = "err:" + err.Error()
 				return
@@ -121,11 +121,11 @@ func TestRT_CompleteFailureThenRetryRunsAgain(t *testing.T) {
 		runs.Add(1)
 		return &mcp.CallToolResult{}, nil
 	})
-	res, err := h(context.Background(), "tools/call", rtReq("k", `{}`))
+	res, err := h(t.Context(), "tools/call", rtReq("k", `{}`))
 	st1 := res.(*mcp.CallToolResult).Meta[MetaStatus]
 	st.down.Store(false)
 	time.Sleep(80 * time.Millisecond) // response lost; client retries after backoff
-	res2, err2 := h(context.Background(), "tools/call", rtReq("k", `{}`))
+	res2, err2 := h(t.Context(), "tools/call", rtReq("k", `{}`))
 	if runs.Load() != 1 {
 		t.Fatalf("DOUBLE EXECUTION after a 70ms store outage: runs=%d first=(%v,%v) retry=(%v,%v) events=%v",
 			runs.Load(), st1, err, res2.(*mcp.CallToolResult).Meta[MetaStatus], err2, events)
@@ -144,7 +144,7 @@ func TestRT_PlainErrorReportedAsFinalFailure(t *testing.T) {
 		})
 	srv.AddReceivingMiddleware(Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant}))
 	cs := rtPair(t, srv, Retry(*fast(RetryOptions{})))
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{}})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{}})
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("MISLEADING ERROR: side effect ran %d time(s) but caller got a plain failure, not OutcomeUnknownError: %T %v", acted.Load(), err, err)
 	}
@@ -155,7 +155,7 @@ func TestRT_PlainErrorReportedAsFinalFailure(t *testing.T) {
 func TestRT_AdvertiseWithoutDedupeDoubleCharges(t *testing.T) {
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: false, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{loseNth(1)}})
-	_, err := cs.CallTool(context.Background(), callCharge("o1"))
+	_, err := cs.CallTool(t.Context(), callCharge("o1"))
 	if n := h.ledger.count("o1"); n != 1 {
 		t.Fatalf("DOUBLE EXECUTION: capability advertised, Dedupe not installed: charged %d times, err=%v", n, err)
 	}
@@ -173,9 +173,9 @@ func TestRT_SpoofedEchoEnablesBlindRetry(t *testing.T) {
 			return &mcp.CallToolResult{Meta: mcp.Meta{MetaStatus: "executed"}}, nil
 		})
 	cs := rtPair(t, srv, Retry(*fast(RetryOptions{})), loseNth(2))
-	cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"o": 1}})
+	cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"o": 1}})
 	runs.Store(0)
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"o": 2}})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{"o": 2}})
 	if runs.Load() != 1 {
 		t.Fatalf("DOUBLE EXECUTION: no Dedupe on server, one echoed _meta made the client resend a write: runs=%d err=%v", runs.Load(), err)
 	}
@@ -192,8 +192,8 @@ func TestRT_TwoReplicasSeparateStores(t *testing.T) {
 	}
 	a := Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant})(handler)
 	b := Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant})(handler)
-	a(context.Background(), "tools/call", rtReq("k", `{}`)) // response lost
-	res, _ := b(context.Background(), "tools/call", rtReq("k", `{}`))
+	a(t.Context(), "tools/call", rtReq("k", `{}`)) // response lost
+	res, _ := b(t.Context(), "tools/call", rtReq("k", `{}`))
 	if runs.Load() != 1 {
 		t.Fatalf("DOUBLE EXECUTION behind a load balancer: runs=%d, retry status=%v", runs.Load(), res.(*mcp.CallToolResult).Meta[MetaStatus])
 	}
@@ -213,9 +213,9 @@ func TestRT_ScopeFallthroughCrossTenantReplay(t *testing.T) {
 	})
 	victim := rtReq("k", `{}`)
 	victim.Params.Meta["tenant"] = "abc"
-	h(context.Background(), "tools/call", victim)
+	h(t.Context(), "tools/call", victim)
 	attacker := rtReq("3:abc|k", `{}`) // anonymous caller, crafted key
-	res, err := h(context.Background(), "tools/call", attacker)
+	res, err := h(t.Context(), "tools/call", attacker)
 	if err != nil {
 		return // refused: a caller with no scope gets nothing
 	}
@@ -245,9 +245,9 @@ var rtShared = &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text:
 func TestRT_SharedResultLeaksKeyToOtherCaller(t *testing.T) {
 	mw := Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant})
 	h := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) { return rtShared, nil })
-	h(context.Background(), "tools/call", rtReq("tenantA-secret-key", `{}`))
+	h(t.Context(), "tools/call", rtReq("tenantA-secret-key", `{}`))
 	unkeyed := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge", Arguments: json.RawMessage(`{}`)}}
-	res, _ := h(context.Background(), "tools/call", unkeyed)
+	res, _ := h(t.Context(), "tools/call", unkeyed)
 	if k := res.(*mcp.CallToolResult).Meta[MetaKey]; k != nil {
 		t.Fatalf("KEY LEAK: an unkeyed call by another caller received _meta.idempotency-key=%v (handler's result object was mutated)", k)
 	}
@@ -260,7 +260,7 @@ func TestRT_SharedResultDataRace(t *testing.T) { // run with -race
 	var wg sync.WaitGroup
 	for i := range 32 {
 		wg.Go(func() {
-			h(context.Background(), "tools/call", rtReq(fmt.Sprint("k", i), `{}`))
+			h(t.Context(), "tools/call", rtReq(fmt.Sprint("k", i), `{}`))
 		})
 	}
 	wg.Wait()
@@ -271,12 +271,12 @@ func TestRT_SharedResultDataRace(t *testing.T) { // run with -race
 func TestRT_LapsedLeasesNeverSwept(t *testing.T) {
 	s := NewMemoryStore()
 	now := time.Now()
-	s.SetClock(func() time.Time { return now })
+	s.setClock(func() time.Time { return now })
 	for i := range 10000 {
-		s.Acquire(context.Background(), fmt.Sprint("k", i), "fp", time.Second) // holder dies / Complete fails
+		s.Acquire(t.Context(), fmt.Sprint("k", i), "fp", time.Second) // holder dies / Complete fails
 	}
 	now = now.Add(30 * 24 * time.Hour)
-	s.Acquire(context.Background(), "trigger-sweep", "fp", time.Second)
+	s.Acquire(t.Context(), "trigger-sweep", "fp", time.Second)
 	if n := s.Len(); n > 1 {
 		t.Fatalf("UNBOUNDED GROWTH: %d dead-holder records still held 30 days later", n)
 	}
@@ -293,7 +293,7 @@ func TestRT_StoredResultsUnbounded(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	for i := range 200 { // one client, 200 cheap calls with fresh keys
-		h(context.Background(), "tools/call", rtReq(fmt.Sprint("k", i), `{}`))
+		h(t.Context(), "tools/call", rtReq(fmt.Sprint("k", i), `{}`))
 	}
 	runtime.GC()
 	runtime.ReadMemStats(&after)
@@ -310,16 +310,16 @@ func TestRT_RetryAfterTTLRunsAgain(t *testing.T) {
 	t.Skip("accepted limit: a key is honoured for TTL; documented on DedupeOptions.TTL and in the README")
 	store := NewMemoryStore()
 	now := time.Now()
-	store.SetClock(func() time.Time { return now })
+	store.setClock(func() time.Time { return now })
 	var runs atomic.Int64
 	mw := Dedupe(store, DedupeOptions{Scope: SingleTenant})
 	h := mw(func(context.Context, string, mcp.Request) (mcp.Result, error) {
 		runs.Add(1)
 		return &mcp.CallToolResult{}, nil
 	})
-	h(context.Background(), "tools/call", rtReq("k", `{}`))
+	h(t.Context(), "tools/call", rtReq("k", `{}`))
 	now = now.Add(24*time.Hour + time.Second) // README: "call again later with unknown.Key"
-	res, err := h(context.Background(), "tools/call", rtReq("k", `{}`))
+	res, err := h(t.Context(), "tools/call", rtReq("k", `{}`))
 	if runs.Load() != 1 {
 		t.Fatalf("DOUBLE EXECUTION: same key 24h01s later ran again silently: status=%v err=%v", res.(*mcp.CallToolResult).Meta[MetaStatus], err)
 	}
@@ -331,8 +331,8 @@ func TestRT_DeriveKeysSwallowsIntendedRepeat(t *testing.T) {
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{})})
 	// The user asks the agent to buy two identical gift cards: two steps.
-	_, err1 := cs.CallTool(WithKey(context.Background(), StepKey("run-42", "giftcard-1")), callCharge("giftcard"))
-	r2, err2 := cs.CallTool(WithKey(context.Background(), StepKey("run-42", "giftcard-2")), callCharge("giftcard"))
+	_, err1 := cs.CallTool(WithKey(t.Context(), StepKey("run-42", "giftcard-1")), callCharge("giftcard"))
+	r2, err2 := cs.CallTool(WithKey(t.Context(), StepKey("run-42", "giftcard-2")), callCharge("giftcard"))
 	if h.ledger.count("giftcard") != 2 {
 		t.Fatalf("LOST WRITE: 2 intended calls, %d executed; second returned err=%v/%v status=%v isError=%v (success reported)",
 			h.ledger.count("giftcard"), err1, err2, r2.Meta[MetaStatus], r2.IsError)
@@ -385,10 +385,10 @@ func TestRT_ReplayFidelity(t *testing.T) {
 	}
 	cs := rtPair(t, srv, capture)
 	p := &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{}, Meta: mcp.Meta{MetaKey: "k"}}
-	if _, err := cs.CallTool(context.Background(), p); err != nil {
+	if _, err := cs.CallTool(t.Context(), p); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cs.CallTool(context.Background(), p); err != nil {
+	if _, err := cs.CallTool(t.Context(), p); err != nil {
 		t.Fatal(err)
 	}
 	if raw[0] != raw[1] {
@@ -415,7 +415,7 @@ func TestRT_CancelWedgesKeyEvenWhenHandlerDidNothing(t *testing.T) {
 	srv.AddReceivingMiddleware(Dedupe(NewMemoryStore(), DedupeOptions{Scope: SingleTenant}))
 	opts := RetryOptions{MaxAttempts: 6, AttemptTimeout: 40 * time.Millisecond, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond, Seed: 1}
 	cs := rtPair(t, srv, Retry(opts))
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{}})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{}})
 	// Every attempt timed out on the client, so the client cannot know
 	// what happened. The server can: the handler said it did nothing, so
 	// the key must not be wedged. A patient retry with the same key runs.
@@ -424,7 +424,7 @@ func TestRT_CancelWedgesKeyEvenWhenHandlerDidNothing(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	patient := rtPair(t, srv)
-	res, err := patient.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{},
+	res, err := patient.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: map[string]any{},
 		Meta: mcp.Meta{MetaKey: u.Key}})
 	if err != nil || res.IsError || acted.Load() != 1 {
 		t.Fatalf("WEDGED: retry with key: res %+v err %v acted %d", res, err, acted.Load())
@@ -436,7 +436,7 @@ func TestRT_CancelWedgesKeyEvenWhenHandlerDidNothing(t *testing.T) {
 func TestRT_StoreDownReportedAsUnknown(t *testing.T) {
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, store: failingStore{}, retry: fast(RetryOptions{})})
-	_, err := cs.CallTool(context.Background(), callCharge("o1"))
+	_, err := cs.CallTool(t.Context(), callCharge("o1"))
 	if errors.Is(err, ErrOutcomeUnknown) && h.ledger.count("o1") == 0 {
 		t.Fatalf("MISLEADING ERROR: nothing could have run (Acquire failed every time) but caller is told outcome unknown: %v", err)
 	}
@@ -454,7 +454,7 @@ func TestRT_NonStringKeyBypassesDedupe(t *testing.T) {
 	for range 2 {
 		req := rtReq("", `{}`)
 		req.Params.Meta[MetaKey] = float64(12345) // a client that sends a numeric key
-		if _, err := h(context.Background(), "tools/call", req); err != nil {
+		if _, err := h(t.Context(), "tools/call", req); err != nil {
 			return // rejected: fine
 		}
 	}
@@ -473,10 +473,10 @@ func TestRT_FingerprintIgnoresInputResponses(t *testing.T) {
 	})
 	a := rtReq("k", `{}`)
 	a.Params.RequestState = "user-declined"
-	h(context.Background(), "tools/call", a)
+	h(t.Context(), "tools/call", a)
 	b := rtReq("k", `{}`)
 	b.Params.RequestState = "user-approved"
-	res, err := h(context.Background(), "tools/call", b)
+	res, err := h(t.Context(), "tools/call", b)
 	if err == nil {
 		if got := res.(*mcp.CallToolResult).Content[0].(*mcp.TextContent).Text; got != "answered:user-approved" {
 			t.Fatalf("WRONG RESULT REPLAYED: follow-up with different requestState/inputResponses got %q, no conflict error", got)
@@ -493,8 +493,8 @@ func TestRT_NonToolResultReleasesKey(t *testing.T) {
 		runs.Add(1)                        // long-running job started
 		return &mcp.ListToolsResult{}, nil // stand-in for a CreateTaskResult
 	})
-	h(context.Background(), "tools/call", rtReq("k", `{}`))
-	h(context.Background(), "tools/call", rtReq("k", `{}`))
+	h(t.Context(), "tools/call", rtReq("k", `{}`))
+	h(t.Context(), "tools/call", rtReq("k", `{}`))
 	if runs.Load() != 1 {
 		t.Fatalf("DOUBLE EXECUTION: a task-style (non CallToolResult) result releases the key; ran %d times", runs.Load())
 	}
@@ -505,10 +505,10 @@ func TestRT_NonToolResultReleasesKey(t *testing.T) {
 func TestRT_CompleteAfterLapseDropsResult(t *testing.T) {
 	s := NewMemoryStore()
 	now := time.Now()
-	s.SetClock(func() time.Time { return now })
-	rec, _ := s.Acquire(context.Background(), "k", "fp", time.Second)
+	s.setClock(func() time.Time { return now })
+	rec, _ := s.Acquire(t.Context(), "k", "fp", time.Second)
 	now = now.Add(time.Second) // exactly at the boundary, no contender
-	err := s.Complete(context.Background(), "k", rec.Token, []byte(`{}`), time.Hour)
+	err := s.Complete(t.Context(), "k", rec.Token, []byte(`{}`), time.Hour)
 	if err != nil {
 		t.Fatalf("LOST RESULT: uncontended holder refused at lease boundary: %v", err)
 	}
@@ -526,7 +526,7 @@ func TestRT_ReplayWireBytesDiffer(t *testing.T) {
 		}, nil
 	})
 	wire := func() string {
-		res, err := h(context.Background(), "tools/call", rtReq("k", `{}`))
+		res, err := h(t.Context(), "tools/call", rtReq("k", `{}`))
 		if err != nil {
 			t.Fatal(err)
 		}

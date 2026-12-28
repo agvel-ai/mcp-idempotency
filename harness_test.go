@@ -187,7 +187,7 @@ func (h *harness) connect(t testing.TB, s setup) *mcp.ClientSession {
 	}
 	srv := h.server(s)
 	ct, st := mcp.NewInMemoryTransports()
-	ctx := context.Background()
+	ctx := t.Context()
 	ss, err := srv.Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatal(err)

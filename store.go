@@ -1,10 +1,11 @@
 package idempotency
 
 import (
+	"bytes"
+	"cmp"
 	"container/heap"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"sync"
 	"time"
@@ -50,7 +51,8 @@ type Record struct {
 	// store. A holder passes it to the resource it writes to, which
 	// rejects a write carrying a fence lower than one it has already
 	// seen for the same key. That is what stops a paused holder whose
-	// lease lapsed from acting after its successor did.
+	// lease lapsed from acting after its successor did. A store that
+	// loses its data starts again from a low fence.
 	Fence uint64
 	// TakenOver, for Acquired, reports that the key was held by a caller
 	// whose lease lapsed before it finished. That caller may have acted.
@@ -70,6 +72,11 @@ var ErrStoreFull = errors.New("idempotency: store is full")
 // key, and every replica of a server must share one store: a retry that
 // lands on a replica with a different store runs the call again. The
 // storetest package checks an implementation against these rules.
+//
+// A key holds bytes a client chose, a zero byte included, so a store must
+// not keep it in a column type that alters or refuses some of them. A write
+// that returns an error should not have taken effect: the caller tries again
+// and would be told [ErrNotHolder].
 //
 // A lease is how long a holder may go without renewing before another
 // caller may take the key over. A holder keeps the key past its lease until
@@ -97,6 +104,7 @@ type Waiter interface {
 }
 
 // MemoryStore is a [Store] in process memory, for a single server process.
+// The zero value is ready to use.
 type MemoryStore struct {
 	// MaxEntries bounds the number of keys kept, live or done. Acquire
 	// returns [ErrStoreFull] past it. Zero means 1,000,000.
@@ -109,7 +117,7 @@ type MemoryStore struct {
 	mu      sync.Mutex
 	records map[string]*memRecord
 	exp     expiryHeap
-	now     func() time.Time
+	clock   func() time.Time // nil: time.Now
 	fence   uint64
 }
 
@@ -124,15 +132,13 @@ type memRecord struct {
 }
 
 // NewMemoryStore returns an empty MemoryStore.
-func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{records: map[string]*memRecord{}, now: time.Now}
-}
+func NewMemoryStore() *MemoryStore { return new(MemoryStore) }
 
-// SetClock replaces time.Now, for tests.
-func (s *MemoryStore) SetClock(now func() time.Time) {
-	s.mu.Lock()
-	s.now = now
-	s.mu.Unlock()
+func (s *MemoryStore) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
 }
 
 // Len returns the number of keys kept, live or done.
@@ -140,14 +146,6 @@ func (s *MemoryStore) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.records)
-}
-
-func newToken() string {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic("idempotency: crypto/rand: " + err.Error())
-	}
-	return hex.EncodeToString(b[:])
 }
 
 // forgetAt is when a record may be dropped.
@@ -202,11 +200,7 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease 
 		return Record{State: InFlight, Fingerprint: r.fingerprint}, nil
 	}
 	if r == nil {
-		max := s.MaxEntries
-		if max <= 0 {
-			max = 1_000_000
-		}
-		if len(s.records) >= max {
+		if len(s.records) >= cmp.Or(max(s.MaxEntries, 0), 1_000_000) {
 			return Record{}, ErrStoreFull
 		}
 	} else {
@@ -215,10 +209,13 @@ func (s *MemoryStore) Acquire(_ context.Context, key, fingerprint string, lease 
 	s.fence++
 	nr := &memRecord{
 		fingerprint: fingerprint,
-		token:       newToken(),
+		token:       rand.Text(),
 		fence:       s.fence,
 		until:       now.Add(lease),
 		waitc:       make(chan struct{}),
+	}
+	if s.records == nil {
+		s.records = map[string]*memRecord{}
 	}
 	s.records[key] = nr
 	heap.Push(&s.exp, expiry{at: s.forgetAt(nr), key: key, rec: nr})
@@ -255,7 +252,7 @@ func (s *MemoryStore) Complete(_ context.Context, key, token string, result []by
 	}
 	r.done = true
 	r.token = ""
-	r.result = append([]byte(nil), result...)
+	r.result = bytes.Clone(result)
 	r.until = s.now().Add(ttl)
 	close(r.waitc)
 	// The heap entry still carries the older lapse time; push the

@@ -43,6 +43,7 @@ func Run(t *testing.T, newStore func(t *testing.T) idempotency.Store) {
 		{"OneWinnerUnderContention", oneWinner},
 		{"ResultExpiresAfterTTL", resultExpires},
 		{"StoredResultIsACopy", storedResultIsACopy},
+		{"KeysAreBytes", keysAreBytes},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) { c.fn(t, newStore(t)) })
@@ -234,5 +235,11 @@ func storedResultIsACopy(t *testing.T, s idempotency.Store) {
 	buf[2] = 'X'
 	if d := expect(t, s, "k", "fp", idempotency.Done); string(d.Result) != `{"a":1}` {
 		t.Fatalf("stored result changed with the caller's buffer: %s", d.Result)
+	}
+}
+
+func keysAreBytes(t *testing.T, s idempotency.Store) {
+	for _, key := range []string{"k", "K", "k\x00", "k\x00a", "k ", "\xff", "\u00e9", "e\u0301", "'"} {
+		mustAcquire(t, s, key, "fp") // fails if it matches an earlier one
 	}
 }
