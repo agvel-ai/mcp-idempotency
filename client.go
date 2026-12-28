@@ -262,7 +262,16 @@ const (
 	clsNotStarted
 )
 
-var classNames = [...]string{"ok", "error", "unknown", "retryable-result", "retryable-code", "in-progress", "server-unknown", "not-started"}
+var classNames = [...]string{
+	clsOK:              "ok",
+	clsFinal:           "error",
+	clsUnknown:         "unknown",
+	clsRetryableResult: "retryable-result",
+	clsRetryableCode:   "retryable-code",
+	clsInProgress:      "in-progress",
+	clsServerUnknown:   "server-unknown",
+	clsNotStarted:      "not-started",
+}
 
 // Codes the SDK's own transport puts on failures where the server may still
 // have received the request: a connection closing and a transport rejection
