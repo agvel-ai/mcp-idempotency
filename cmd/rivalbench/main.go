@@ -40,6 +40,7 @@ func strategies() []strategy {
 		{name: "mcp-idempotency (Scope=tenant)", client: mcpretryClient(attempts), server: mcpretryServer(true, idempotency.TakeoverUnknown), ownTimeout: true},
 		{name: "mcp-idempotency (Scope=tenant, TakeoverRerun)", client: mcpretryClient(attempts), server: mcpretryServer(true, idempotency.TakeoverRerun), ownTimeout: true},
 		{name: "mcp-idempotency (SingleTenant on a shared server)", client: mcpretryClient(attempts), server: mcpretryServer(false, idempotency.TakeoverUnknown), ownTimeout: true},
+		{name: "mcp-idempotency (Scope=tenant, SQLite file)", client: mcpretryClient(attempts), server: sqliteServer, ownTimeout: true},
 		{name: "ogdevhq/mcp-retry-safe", client: ogdevClient(attempts), server: ogdevServer, ownTimeout: true},
 		{name: "tripl3tr3s/mcp-tool-idempotency + keyed resend", client: keyedClient(attempts), server: t3Server(true), ownTimeout: true},
 		{name: "tripl3tr3s defaults + keyed resend", client: keyedClient(attempts), server: t3Server(false), ownTimeout: true},

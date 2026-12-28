@@ -13,10 +13,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/ashwingopalsamy/mcp-idempotency/sqlitestore"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -89,17 +93,22 @@ func renewer(period time.Duration, f func()) (stop func()) {
 
 // ---------------------------------------------------------- mcp-idempotency
 
-// crashStore wraps MemoryStore so a crashed holder's writes vanish (a dead
-// process cannot renew or complete), and a non-durable restart empties it.
+// crashStore wraps a store so a crashed holder's writes vanish (a dead
+// process cannot renew or complete). restart returns the store the next
+// process finds: an empty one, the same one, or the same file opened again.
 type crashStore struct {
 	mu      sync.Mutex
-	inner   *idempotency.MemoryStore
+	inner   idempotency.Store
 	holder  map[string]string // storeKey -> current holder token
 	dead    map[string]bool   // dead tokens
-	durable bool
+	restart func(idempotency.Store) idempotency.Store
 }
 
-func (s *crashStore) cur() *idempotency.MemoryStore {
+func newCrashStore(inner idempotency.Store, restart func(idempotency.Store) idempotency.Store) *crashStore {
+	return &crashStore{inner: inner, holder: map[string]string{}, dead: map[string]bool{}, restart: restart}
+}
+
+func (s *crashStore) cur() idempotency.Store {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.inner
@@ -142,39 +151,78 @@ func (s *crashStore) Release(ctx context.Context, key, tok string) error {
 	return s.cur().Release(ctx, key, tok)
 }
 
-func (s *crashStore) Wait(key string) <-chan struct{} { return s.cur().Wait(key) }
-
 func (s *crashStore) crash(storeKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t, ok := s.holder[storeKey]; ok {
 		s.dead[t] = true
 	}
-	if !s.durable {
-		s.inner = idempotency.NewMemoryStore()
-	}
+	s.inner = s.restart(s.inner)
+}
+
+// memCrashStore is a crashStore around a MemoryStore, which can also wake
+// waiting duplicates.
+type memCrashStore struct{ *crashStore }
+
+func (s memCrashStore) Wait(key string) <-chan struct{} {
+	return s.cur().(*idempotency.MemoryStore).Wait(key)
 }
 
 // mcpretryServer is the library's own Dedupe with durations scaled 1:100.
 // scoped keys by tenant; otherwise all callers share SingleTenant.
 func mcpretryServer(scoped bool, takeover idempotency.TakeoverPolicy) serverFactory {
 	return func(env *serverEnv) mcp.Middleware {
-		cs := &crashStore{inner: idempotency.NewMemoryStore(), holder: map[string]string{}, dead: map[string]bool{}, durable: env.sc.durable}
-		opts := idempotency.DedupeOptions{Lease: scaled(30 * time.Second), InFlightWait: scaled(5 * time.Second),
-			Scope: idempotency.SingleTenant, Takeover: takeover}
-		if scoped {
-			opts.Scope = func(_ context.Context, req *mcp.CallToolRequest) string { return tenantOf(req) }
-		}
-		env.onCrash = func(req *mcp.CallToolRequest) {
-			k, _ := keyOf(req)
-			s := "single-tenant"
-			if scoped {
-				s = tenantOf(req)
+		cs := newCrashStore(idempotency.NewMemoryStore(), func(old idempotency.Store) idempotency.Store {
+			if env.sc.durable {
+				return old
 			}
-			cs.crash(fmt.Sprintf("%d:%s|%s", len(s), s, k))
-		}
-		return idempotency.Dedupe(cs, opts)
+			return idempotency.NewMemoryStore()
+		})
+		return dedupe(env, cs, memCrashStore{cs}, scoped, takeover)
 	}
+}
+
+// sqliteServer is Dedupe scoped by tenant on a real SQLite file, which each
+// crash closes and opens again.
+func sqliteServer(env *serverEnv) mcp.Middleware {
+	dir, err := os.MkdirTemp("", "rivalbench")
+	if err != nil {
+		log.Fatal(err)
+	}
+	open := func() idempotency.Store {
+		s, err := sqlitestore.Open(filepath.Join(dir, "keys.db"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		return s
+	}
+	cs := newCrashStore(open(), func(old idempotency.Store) idempotency.Store {
+		old.(*sqlitestore.Store).Close()
+		return open()
+	})
+	env.onClose = func() {
+		cs.cur().(*sqlitestore.Store).Close()
+		os.RemoveAll(dir)
+	}
+	return dedupe(env, cs, cs, true, idempotency.TakeoverUnknown)
+}
+
+// dedupe installs Dedupe on store, which is cs or a wrapper of it.
+func dedupe(env *serverEnv, cs *crashStore, store idempotency.Store, scoped bool, takeover idempotency.TakeoverPolicy) mcp.Middleware {
+	opts := idempotency.DedupeOptions{Lease: scaled(30 * time.Second), InFlightWait: scaled(5 * time.Second),
+		Scope: idempotency.SingleTenant, Takeover: takeover}
+	if scoped {
+		opts.Scope = func(_ context.Context, req *mcp.CallToolRequest) string { return tenantOf(req) }
+	}
+	env.onCrash = func(req *mcp.CallToolRequest) {
+		k, _ := keyOf(req)
+		s := "single-tenant"
+		if scoped {
+			s = tenantOf(req)
+		}
+		cs.crash(fmt.Sprintf("%d:%s|%s", len(s), s, k))
+	}
+	return idempotency.Dedupe(store, opts)
 }
 
 // ---------------------------------------------- ogdevhq/mcp-retry-safe

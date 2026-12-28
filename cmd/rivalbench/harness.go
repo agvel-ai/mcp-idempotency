@@ -271,6 +271,9 @@ func run(st strategy, sc scenario, n, workers int, seed uint64) (metrics, error)
 	if st.server != nil {
 		srv.AddReceivingMiddleware(st.server(env))
 	}
+	if env.onClose != nil {
+		defer env.onClose()
+	}
 
 	sessions := 1
 	if sc.shape == "tenants" {
@@ -410,6 +413,7 @@ type serverEnv struct {
 	mu      sync.Mutex
 	rng     *rand.Rand
 	onCrash func(req *mcp.CallToolRequest)
+	onClose func() // removes what the server left on disk
 }
 
 func (e *serverEnv) latency() time.Duration {
