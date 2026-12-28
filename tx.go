@@ -39,15 +39,15 @@ func (c *call) serveTx(ctx context.Context) (mcp.Result, error) {
 		case err != nil:
 			return nil, c.unavailable(err)
 		case rec.State == Acquired:
-			return c.runTx(ctx, rec, tx)
+			return c.runTx(ctx, &rec, tx)
 		}
-		if res, err, answered := c.answer(ctx, rec); answered {
+		if res, err, answered := c.answer(ctx, &rec); answered {
 			return res, err
 		}
 	}
 }
 
-func (c *call) runTx(ctx context.Context, rec Record, tx Tx) (mcp.Result, error) {
+func (c *call) runTx(ctx context.Context, rec *Record, tx Tx) (mcp.Result, error) {
 	defer tx.Rollback() // also when the handler panics
 	if rec.TakenOver {
 		// The key was held outside a transaction: the tool was not
@@ -62,7 +62,7 @@ func (c *call) runTx(ctx context.Context, rec Record, tx Tx) (mcp.Result, error)
 	hctx, cancel := context.WithTimeout(ctx, c.opts.Lease/2)
 	defer cancel()
 	hctx = context.WithValue(hctx, infoCtx, CallInfo{Key: c.key, Fence: rec.Fence})
-	res, err := c.next(context.WithValue(hctx, txCtx, tx.SQL()), c.method, c.req)
+	res, err := c.next(context.WithValue(hctx, txCtx, tx.SQL()), c.method, c.takeReq())
 
 	ctr, _ := res.(*mcp.CallToolResult)
 	switch {

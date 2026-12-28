@@ -256,49 +256,60 @@ func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
 				}
 				return res, err
 			case "tools/call":
-			default:
-				return next(ctx, method, req)
-			}
-			ctr, ok := req.(*mcp.CallToolRequest)
-			if !ok || ctr.Params == nil || !opts.Covers(ctr.Params.Name) {
-				return next(ctx, method, req)
-			}
-			effect := opts.Effects[ctr.Params.Name]
-			raw, present := ctr.Params.Meta[MetaKey]
-			if !present {
-				if opts.RequireKey(ctr.Params.Name) {
-					return nil, invalidParams("tool %q requires %s in _meta", ctr.Params.Name, MetaKey)
+				c, err := newCall(ctx, &opts, store, req)
+				if err != nil {
+					return nil, err
 				}
-				if effect != Transactional {
-					return next(ctx, method, req)
+				if c != nil {
+					c.next, c.method = next, method
+					return c.serve(ctx)
 				}
-				raw = NewKey() // the tool counts on a transaction
 			}
-			key, ok := raw.(string)
-			switch {
-			case !ok:
-				return nil, invalidParams("%s must be a string", MetaKey)
-			case key == "":
-				return nil, invalidParams("%s is empty", MetaKey)
-			case len(key) > MaxKeyLen:
-				return nil, invalidParams("%s longer than %d bytes", MetaKey, MaxKeyLen)
-			}
-			if _, ok := KeyTime(key); opts.RequireTimedKeys && !ok {
-				return nil, invalidParams("%s does not say when it was made; make it with NewKey, or StepKey from a run made with NewKey", MetaKey)
-			}
-			scope := opts.Scope(ctx, ctr)
-			if scope == "" {
-				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest,
-					Message: "idempotency: no scope for this caller; the call was not run"}
-			}
-			d := call{
-				opts: &opts, store: store, next: next,
-				method: method, req: ctr, tool: ctr.Params.Name, effect: effect,
-				key: key, rawKey: raw, storeKey: storeKey(scope, key),
-			}
-			return d.serve(ctx)
+			return next(ctx, method, req)
 		}
 	}
+}
+
+// newCall returns nil if the call is none of Dedupe's business, and an error if
+// it must not run.
+func newCall(ctx context.Context, opts *DedupeOptions, store Store, req mcp.Request) (*call, error) {
+	ctr, ok := req.(*mcp.CallToolRequest)
+	if !ok || ctr.Params == nil || !opts.Covers(ctr.Params.Name) {
+		return nil, nil
+	}
+	effect := opts.Effects[ctr.Params.Name]
+	raw, present := ctr.Params.Meta[MetaKey]
+	if !present {
+		if opts.RequireKey(ctr.Params.Name) {
+			return nil, invalidParams("tool %q requires %s in _meta", ctr.Params.Name, MetaKey)
+		}
+		if effect != Transactional {
+			return nil, nil
+		}
+		raw = NewKey() // the tool counts on a transaction
+	}
+	key, ok := raw.(string)
+	switch {
+	case !ok:
+		return nil, invalidParams("%s must be a string", MetaKey)
+	case key == "":
+		return nil, invalidParams("%s is empty", MetaKey)
+	case len(key) > MaxKeyLen:
+		return nil, invalidParams("%s longer than %d bytes", MetaKey, MaxKeyLen)
+	}
+	if _, ok := KeyTime(key); opts.RequireTimedKeys && !ok {
+		return nil, invalidParams("%s does not say when it was made; make it with NewKey, or StepKey from a run made with NewKey", MetaKey)
+	}
+	scope := opts.Scope(ctx, ctr)
+	if scope == "" {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest,
+			Message: "idempotency: no scope for this caller; the call was not run"}
+	}
+	return &call{
+		opts: opts, store: store,
+		req: ctr, tool: ctr.Params.Name, effect: effect,
+		key: key, rawKey: raw, storeKey: storeKey(scope, key),
+	}, nil
 }
 
 func invalidParams(format string, args ...any) error {
@@ -365,6 +376,15 @@ type call struct {
 	storeKey string
 	fp       string
 	deadline time.Time // when a duplicate stops waiting
+	rec      Record    // what the store last said about the key
+}
+
+// takeReq returns the request for the tool, which is the last to need it. If c
+// kept it, a slow tool would keep all of it in memory.
+func (c *call) takeReq() *mcp.CallToolRequest {
+	req := c.req
+	c.req = nil
+	return req
 }
 
 func (c *call) event(outcome string) {
@@ -384,8 +404,9 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 	}
 	for {
 		began := time.Now()
-		rec, err := c.store.Acquire(ctx, c.storeKey, c.fp, c.opts.Lease, c.opts.TTL)
-		if err != nil {
+		var err error
+		rec := &c.rec
+		if *rec, err = c.store.Acquire(ctx, c.storeKey, c.fp, c.opts.Lease, c.opts.TTL); err != nil {
 			return nil, c.unavailable(err)
 		}
 		if rec.State == Acquired {
@@ -404,7 +425,7 @@ func (c *call) serve(ctx context.Context) (mcp.Result, error) {
 
 // answer answers a duplicate from what the store says about its key, or waits
 // for the call that holds it and reports false.
-func (c *call) answer(ctx context.Context, rec Record) (res mcp.Result, err error, answered bool) {
+func (c *call) answer(ctx context.Context, rec *Record) (res mcp.Result, err error, answered bool) {
 	if !fingerprintMatches(rec.Fingerprint, c.fp) {
 		c.event("conflict")
 		return nil, &jsonrpc.Error{Code: CodeKeyConflict,
@@ -485,7 +506,7 @@ func (c *call) notKept() error {
 // time may be off by the skew between the clocks of its maker and the store, so a
 // record is sure to exist only until MaxKeyAge less the skew. Both times here are
 // thus taken from those two clocks; the server's own does not matter.
-func (c *call) misdated(rec Record) error {
+func (c *call) misdated(rec *Record) error {
 	made, ok := KeyTime(c.key)
 	if !ok || rec.TakenOver {
 		return nil
@@ -628,7 +649,7 @@ func elapsed(t time.Time) time.Duration {
 
 // run runs the tool, or settles the call that vanished before it, while
 // holding the key under rec, which was acquired at began or later.
-func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result, error) {
+func (c *call) run(ctx context.Context, rec *Record, began time.Time) (mcp.Result, error) {
 	info := CallInfo{Key: c.key, TakenOver: rec.TakenOver, Fence: rec.Fence}
 	hctx, cancelHandler := context.WithCancelCause(context.WithValue(ctx, infoCtx, info))
 	defer cancelHandler(nil)
@@ -664,10 +685,15 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 		return nil, err
 	}
 
-	res, err := c.next(hctx, c.method, c.req)
+	res, err := c.next(hctx, c.method, c.takeReq())
 	finished = true
 	stopRenewing()
+	return c.conclude(ctx, rec, res, err, hctx.Err() != nil)
+}
 
+// conclude records what became of the tool's run and answers the call. It is
+// apart from run so that a tool at work does not hold on to its stack.
+func (c *call) conclude(ctx context.Context, rec *Record, res mcp.Result, err error, cancelled bool) (mcp.Result, error) {
 	const lost = "lost its lease to another call while running"
 	ctr, _ := res.(*mcp.CallToolResult)
 	switch {
@@ -687,7 +713,7 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 			return c.withStatus(ctr, StatusUnrecorded), nil
 		}
 		return c.withStatus(ctr, StatusReleased), nil
-	case hctx.Err() != nil && (err != nil || ctr == nil || ctr.IsError),
+	case cancelled && (err != nil || ctr == nil || ctr.IsError),
 		err != nil && !refused(err):
 		// Cancelled mid-run, or failed in a way that says nothing about
 		// whether it acted. The caller must not read the error as "it did
@@ -731,7 +757,7 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 
 // ready is the last look before the tool runs. It returns an error if the
 // caller is gone, and, if asked to renew the lease, if the key is no longer held.
-func (c *call) ready(ctx context.Context, rec Record, renew bool, stopRenewing func()) error {
+func (c *call) ready(ctx context.Context, rec *Record, renew bool, stopRenewing func()) error {
 	if ctx.Err() != nil {
 		stopRenewing()
 		if rec.TakenOver {
@@ -773,7 +799,7 @@ func (c *call) encode(res *mcp.CallToolResult, fence uint64) (data []byte, outco
 // settleVanished deals with a key taken over from a OneShot call that
 // vanished. It reports false if that call certainly did nothing, so that this
 // one has to run the tool.
-func (c *call) settleVanished(ctx context.Context, rec Record, info CallInfo, stopRenewing func()) (res mcp.Result, err error, settled bool) {
+func (c *call) settleVanished(ctx context.Context, rec *Record, info CallInfo, stopRenewing func()) (res mcp.Result, err error, settled bool) {
 	if c.opts.Check == nil {
 		stopRenewing()
 		c.finish(ctx, rec, unknownOutcome(rec.Vanished), "unknown")
@@ -831,7 +857,7 @@ func errString(err error, r *mcp.CallToolResult) string {
 }
 
 // release forgets the key and reports the event, with the errors of finish.
-func (c *call) release(ctx context.Context, rec Record) error {
+func (c *call) release(ctx context.Context, rec *Record) error {
 	failed := false
 	err := c.persist(ctx, func(ctx context.Context) error {
 		err := c.store.Release(ctx, c.storeKey, rec.Token)
@@ -858,7 +884,7 @@ var (
 // interrupted records that this call may or may not have acted. If a retry can
 // check or run it again, it ends the lease instead, so that the next one takes
 // the key over.
-func (c *call) interrupted(ctx context.Context, rec Record) error {
+func (c *call) interrupted(ctx context.Context, rec *Record) error {
 	if !c.runsOnce() {
 		return c.settle("unknown", c.persist(ctx, func(ctx context.Context) error {
 			return c.store.Extend(ctx, c.storeKey, rec.Token, 0)
@@ -889,7 +915,7 @@ func (c *call) persist(ctx context.Context, write func(context.Context) error) e
 
 // finish completes the key and reports the event. It returns errLost if
 // another call took the key over, and errUnrecorded if the store failed.
-func (c *call) finish(ctx context.Context, rec Record, data []byte, outcome string) error {
+func (c *call) finish(ctx context.Context, rec *Record, data []byte, outcome string) error {
 	err := c.complete(ctx, rec.Token, data)
 	if errors.Is(err, ErrNotHolder) && c.runsOnce() && !isUnknown(data) {
 		err = c.putRight(ctx, rec, data)
@@ -900,7 +926,7 @@ func (c *call) finish(ctx context.Context, rec Record, data []byte, outcome stri
 // putRight makes data the outcome of a call that stalled, if the retry that took
 // its key recorded that its outcome is unknown. Now it is known. Nil data
 // means that the call did nothing.
-func (c *call) putRight(ctx context.Context, rec Record, data []byte) error {
+func (c *call) putRight(ctx context.Context, rec *Record, data []byte) error {
 	return c.persist(ctx, func(ctx context.Context) error {
 		now, err := c.store.Lookup(ctx, c.storeKey)
 		switch {
