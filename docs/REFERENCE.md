@@ -12,7 +12,10 @@ func transfer(ctx context.Context, req *mcp.CallToolRequest, in TransferIn) (*mc
 }
 
 func charge(ctx context.Context, req *mcp.CallToolRequest, in ChargeIn) (*mcp.CallToolResult, ChargeOut, error) {
-	info, _ := idempotency.InfoFromContext(ctx)
+	info, ok := idempotency.InfoFromContext(ctx)
+	if !ok {
+		return nil, ChargeOut{}, errors.New("send an idempotency key with this call")
+	}
 	// info.Key: the key as the client sent it. Two tenants may use the same one,
 	//   so send the provider idempotency.StepKey(tenant, info.Key).
 	// info.TakenOver: an earlier attempt with this key vanished mid-call.
@@ -36,8 +39,8 @@ capabilities and marks each covered tool in `tools/list`.
 An error result is kept and replayed like any other. The SDK also turns an error
 from a handler added with `mcp.AddTool` into an error result, unless it is a bare
 `*jsonrpc.Error`. So a handler that cannot tell whether it acted should say so in
-its result, or return a bare `*jsonrpc.Error`, which `Dedupe` answers with
-outcome unknown. The exceptions are the codes for invalid params and method not
+its result, or return a bare `*jsonrpc.Error`, which `Dedupe` answers as the
+[table below](#what-the-server-does-with-a-key) says. The exceptions are the codes for invalid params and method not
 found: they mean the call was refused and release the key, so never return one
 after acting.
 
@@ -100,7 +103,7 @@ grant that trust. Waits use capped exponential backoff with full jitter and
 honour the server's `retryAfterMs` hint.
 
 Keys are made with `NewKey` for each call unless the caller sets one.
-`StepKey(run, step)` gives a stable key for one step of a run, so a restarted
+`StepKey(run, step)` gives a stable key for one step of a run made with `NewKey`, so a restarted
 agent sends the same key for the same step, and two intended identical calls in
 different steps stay two calls. A step's key is as old as its run, so set `TTL` above
 your longest run. Keys are not derived from arguments, which would
@@ -119,12 +122,12 @@ a `Check` or an operator found out. It can be an error the tool returned.
 | same key, other tool or arguments | `-32062` conflict |
 | holder's lease lapsed (process died) | `OneShot`: `-32063` outcome unknown, or what `Check` finds; `Repeatable`: runs it again |
 | handler returned a JSON-RPC error, was cancelled or panicked after it may have acted | `OneShot`: `-32063` outcome unknown, kept for replay; with a `Check`, or `Repeatable`: `-32061`, and the next retry checks or runs it again |
-| the same in a `Transactional` tool | rolled back; `-32060`, safe to retry |
+| the same in a `Transactional` tool | rolled back; `-32060`, safe to retry with the same key |
 | the database did not confirm a commit | `-32061`; the retry finds out |
 | no record, and the key is older than `MaxKeyAge` (`TTL` by default) | `-32064`, not run |
 | handler returned an error with `_meta.retryable: true` | the result, with status `released`; a retry runs again (see below) |
 | call refused before it ran (unknown tool) | the error; the key is released (see below) |
-| store failed before running | `-32060` not started, safe to retry |
+| store failed before running | `-32060` not started, safe to retry with the same key |
 | store failed after running | the result, with status `unrecorded` |
 | result too large, or not a tool result (a task handle) | returned once; a retry gets `-32065` |
 
@@ -140,16 +143,17 @@ vanished. `MemoryStore` also bounds itself with `MaxEntries`: past it, new keys 
 Calls in one process share their writes to a `sqlitestore` file and their syncs to disk.
 A `Transactional` tool has the file to itself while it runs, and processes that share a
 file take turns, each waiting up to 5 seconds for the other. A call waits for its turn
-until its context ends, and is then answered as not started.
+until its context ends, and is then answered as not started. A `Transactional` call waits
+no longer than `InFlightWait`, and then gets `-32061`.
 
 `filestore` keeps an append-only log in a directory. Calls that wait for the disk
 at the same moment share one write and one sync. The oldest file of the log is deleted
 once every key in it has expired, so one key that is kept for long keeps all later files.
-Keys take about 190 bytes of memory each; results stay on disk. The process has the
+Keys stay in memory, results on disk. The process has the
 directory to itself, so a new version of a server cannot start until the old one has
-stopped. If the disk fails, or the log is damaged before its last entry, the store
-refuses to work instead of forgetting keys. Damage to the last entry looks like a write
-that a crash cut short, and only that entry is dropped.
+stopped. If the disk fails, or the log is damaged before its last write, the store
+refuses to work instead of forgetting keys. Damage to the last write looks like
+one that a crash cut short, so it is dropped, with the changes of every call that shared it.
 
 ## Wire contract
 
@@ -159,7 +163,7 @@ that a crash cut short, and only that entry is dropped.
 | result status | `_meta["idempotency-status"]`: `executed`, `replayed`, `released` or `unrecorded` |
 | server capability | `capabilities.experimental.idempotency`: `{metaKey, ttlSeconds}` |
 | tool mark | `tools/list` tool `_meta.idempotency.dedupe: true` |
-| `-32060` | this call did nothing; `data.retryAfterMs` |
+| `-32060` | this call did nothing, but an earlier one with the key may have; `data.retryAfterMs` |
 | `-32061` | not settled yet; ask again with the same key; `data.retryAfterMs` |
 | `-32062` | key conflict |
 | `-32063` | outcome unknown |

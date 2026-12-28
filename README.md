@@ -25,18 +25,20 @@ go get github.com/ashwingopalsamy/mcp-idempotency
 ```
 
 ```go
-// server
-store, err := postgresstore.New(db, postgresstore.Options{}) // or sqlitestore, filestore, memory
+// Server. postgresstore.Schema returns the statement that creates the table.
+store, err := postgresstore.New(db, postgresstore.Options{})
 srv.AddReceivingMiddleware(idempotency.Dedupe(store, idempotency.DedupeOptions{
-	Scope: tenantOf, // whose key it is; idempotency.SingleTenant if there is one user
+	Scope: tenantOf, // the signed-in tenant or user; SingleTenant if there is only one
 	Effects: map[string]idempotency.Effect{
 		"transfer": idempotency.Transactional,
 		"charge":   idempotency.Repeatable,
 	},
 }))
 
-// client
+// Client. Retry learns from the list which tools are safe to retry.
 client.AddSendingMiddleware(idempotency.Retry(idempotency.RetryOptions{}))
+session, err := client.Connect(ctx, transport, nil)
+tools, err := session.ListTools(ctx, nil)
 ```
 
 [example_test.go](example_test.go) is a complete program.
@@ -47,13 +49,21 @@ You say what each tool does, and that decides what can be promised:
 
 | your tool | `Effect` | what happens |
 |---|---|---|
-| writes to the database that holds the keys | `Transactional` | exactly once: the write commits together with its key |
-| passes the key to a provider that acts once per key | `Repeatable` | a retry runs it again, and the provider acts once |
+| writes only through `TxFromContext`, to the database that holds the keys | `Transactional` | exactly once: the write commits together with its key |
+| sends `StepKey(tenant, key)` to a provider that acts once per key | `Repeatable` | a retry runs it again, and the provider acts once |
 | calls something that can be asked afterwards | `OneShot` with a `Check` | a retry asks first, then replays or runs |
 | anything else | `OneShot`, the default | never run again; the caller is told that the outcome is unknown |
 
-A key made by the library also says when it was made, so a retry that comes after its
-record is gone (24 hours by default) is refused, not run again.
+## Rules
+
+- **Send the same key again.** `Retry` makes a key for each `CallTool`, for its own
+  retries only. To call again after that, pass the key with `WithKey`. `StepKey` gives a
+  restarted agent the same key for the same step of a run.
+- **A call without a key is not protected.** `RequireKey` refuses it.
+- **All copies of a server share one store.**
+- **`Scope` is the tenant or user, never the session**, which changes on a reconnect.
+- **Late retries:** a record is kept for 24 hours by default. After that, a key from
+  `NewKey`, or from `StepKey` with such a run, is refused. Any other key runs again.
 
 ## Stores
 
@@ -69,14 +79,17 @@ Your own store works too, if it passes [`storetest`](storetest).
 ## Measured
 
 - **Lost responses:** 5,000 orders with dropped requests and lost responses. Blind retry
-  charged 1,230 duplicates; this library none, and every order succeeded.
+  charged 1,230 duplicates. This library charged none, and every order succeeded, with up
+  to 8 attempts.
 - **Killed servers:** 159 kills during 1,320 calls over HTTP. No second effect and no
   false answer; 6 calls, all to a plain `OneShot` tool, ended as outcome unknown.
-- **Order of steps:** 1,015,500 orders of two or three attempts, with crashes and stalls.
-  No second effect and no false answer.
-- **Somebody else's study:** 10 of 11 single-server cases right, and both two-server cases.
-  That ties with the best of the other five tools. The miss: a client that makes a new key
-  for each retry.
+- **Simulated crashes:** 1,015,500 different sequences of the steps of two or three
+  attempts at one call, with crashes and stalls between them. No second effect and no
+  false answer.
+- **A study by others**, which we ran again with this library added, on a store that
+  survives a restart: 10 of 11 single-server cases right, and both two-server cases. That
+  ties with the best of the other five tools. The miss: a client that makes a new key for
+  each retry.
 - **Speed:** payments per second with 16 callers, two servers and one PostgreSQL that
   forces every commit to disk:
 
@@ -87,14 +100,13 @@ Your own store works too, if it passes [`storetest`](storetest).
 | mcp-retry-safe | 662 |
 | mcp-tool-idempotency | 655 |
 
-The lead comes from committing the payment and its key together, and shrinks on faster
-disks. Method, raw results, and where other tools are faster:
+A payment here is one row in that database. The lead comes from committing it together
+with its key. It shrinks on faster disks, and is lost when a commit costs almost nothing.
+Method, raw results, and where other tools are faster:
 [docs/EVALUATION.md](docs/EVALUATION.md).
 
 ## Limits
 
-- The agent has to send the same key again. `StepKey` gives a restarted agent the same
-  key for the same step.
 - If the store is lost, so are the keys. That includes a PostgreSQL failover that loses
   the last commits.
 - If your backend already refuses duplicates by a natural key, such as an order number,

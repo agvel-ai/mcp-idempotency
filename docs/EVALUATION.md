@@ -10,8 +10,9 @@ measurements anyone can rerun:
 
 Most of it was measured on one machine (Apple M4 Pro, Go 1.27.5, darwin/arm64)
 over the SDK's in-memory transport. The killed servers run over HTTP, and
-everything with PostgreSQL ran on GitHub's Linux runners. The commands are at the
-end.
+the tests with PostgreSQL ran on GitHub's Linux runners. The study and the speed
+comparison ran every tool as a server of its own on the same Mac, PostgreSQL included.
+The commands are at the end.
 
 ## Method
 
@@ -463,9 +464,9 @@ the canonical JSON for fingerprints is [RFC 8785](https://www.rfc-editor.org/rfc
 
 - Rival rows from `rivalbench` are models of their policies, not runs of their code. Only
   the five tools in the published study were run.
-- All tables but those of the killed servers use the SDK's in-memory transport on one
-  machine, so there is no real network latency. The slow-handler and rival tables
-  depend on timing as well as on seeds.
+- All tables but those of the killed servers, the study and the speed comparison use the
+  SDK's in-memory transport. All of them ran on one machine, so there is no real
+  network latency. The slow-handler and rival tables depend on timing as well as on seeds.
 - The volumes are small (240 to 5,000 calls per row). They show which
   failures a policy allows, not how often they happen in production.
 - Times in `rivalbench` are scaled 1:100 so the run takes minutes. Disk writes
