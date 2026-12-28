@@ -74,11 +74,12 @@ const (
 
 // Store is an [idempotency.Store] in a SQLite file. Create one with [Open].
 type Store struct {
-	db    *sql.DB
-	stmts map[string]*sql.Stmt // of db
-	read  *readers
-	log   *wal
-	calls atomic.Uint64 // counts towards sweepEvery
+	db     *sql.DB
+	stmts  map[string]*sql.Stmt // of db
+	read   *readers
+	writer *writer
+	log    *wal
+	calls  atomic.Uint64 // counts towards sweepEvery
 }
 
 var _ idempotency.TxStore = (*Store)(nil)
@@ -139,7 +140,8 @@ func (s *Store) prepare(abs string) error {
 	if err := s.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
 		return err
 	}
-	s.log = &wal{path: file + "-wal", syncFile: syncFile}
+	s.log = &wal{path: file + "-wal"}
+	s.log.syncFile = s.log.file.sync
 	if _, err := os.Stat(s.log.path); err != nil {
 		return err
 	}
@@ -148,6 +150,7 @@ func (s *Store) prepare(abs string) error {
 		return err
 	}
 	s.read = newReaders(read, s.log)
+	s.writer = newWriter(s.db)
 	return nil
 }
 
@@ -181,7 +184,11 @@ func dsn(abs string) string {
 }
 
 // Close closes the file. Keys stay in it.
-func (s *Store) Close() error { return errors.Join(s.read.close(), s.db.Close()) }
+func (s *Store) Close() error {
+	s.writer.close()
+	s.log.close()
+	return errors.Join(s.read.close(), s.db.Close())
+}
 
 // DB returns the store's own connection to the file, for creating the tables of
 // Transactional tools. There is only one: a call that needs it waits for as
@@ -195,7 +202,7 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 	rec, err := s.read.peek(ctx, []byte(key))
 	rec = due(rec, fingerprint)
 	if err == nil && rec.State == idempotency.Acquired {
-		err = s.write(ctx, func(tx *sql.Tx, now time.Time) error {
+		err = s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 			rec, err = s.claim(ctx, tx, []byte(key), fingerprint, now, lease, keep)
 			return err
 		})
@@ -353,7 +360,7 @@ func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, err
 	if err == nil && rec.State == idempotency.Free {
 		// A transaction may hold the key without anyone seeing it. There is
 		// none while this one has the write lock.
-		err = s.write(ctx, func(tx *sql.Tx, now time.Time) error {
+		err = s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 			rec, err = s.peekTx(ctx, tx, []byte(key), now)
 			return err
 		})
@@ -409,29 +416,20 @@ func due(rec idempotency.Record, fingerprint string) idempotency.Record {
 	return rec // Lapsed: only a retry of the same call may take the key over
 }
 
-// write runs fn in a transaction that holds the write lock. Waiting for the
-// lock can take a while, so now is read once it is held. An error means that
-// nothing was stored, even if ctx ended during the commit. If none is returned,
-// the change is there for all to see, but not yet sure to last.
-func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error) error {
+// write makes a change while holding the write lock. An error means that nothing
+// was stored, even if ctx ended in the meantime. If none is returned, the change
+// is there for all to see, but not yet sure to last.
+func (s *Store) write(ctx context.Context, do change) error {
 	if err := s.log.failed(); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := fn(tx, time.Now()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.writer.do(ctx, do)
 }
 
 // Extend implements [idempotency.Store]. It does not wait for the disk: if the power
 // goes, so does the call that holds the key.
 func (s *Store) Extend(ctx context.Context, key, token string, lease time.Duration) error {
-	return asHolder("extend", s.write(ctx, func(tx *sql.Tx, now time.Time) error {
+	return asHolder("extend", s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		end := now.Add(lease).UnixMicro()
 		return one(tx.StmtContext(ctx, s.stmts[extendSQL]).ExecContext(ctx, end, end, []byte(key), token))
 	}))
@@ -439,7 +437,7 @@ func (s *Store) Extend(ctx context.Context, key, token string, lease time.Durati
 
 // Complete implements [idempotency.Store].
 func (s *Store) Complete(ctx context.Context, key, token string, result []byte, ttl time.Duration) error {
-	return asHolder("complete", s.settle(ctx, func(tx *sql.Tx, now time.Time) error {
+	return asHolder("complete", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		return s.complete(ctx, tx, now, key, token, result, ttl)
 	}))
 }
@@ -451,14 +449,14 @@ func (s *Store) complete(ctx context.Context, tx *sql.Tx, now time.Time, key, to
 
 // Release implements [idempotency.Store].
 func (s *Store) Release(ctx context.Context, key, token string) error {
-	return asHolder("release", s.settle(ctx, func(tx *sql.Tx, _ time.Time) error {
+	return asHolder("release", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, _ time.Time) error {
 		return one(tx.StmtContext(ctx, s.stmts[releaseSQL]).ExecContext(ctx, []byte(key), token))
 	}))
 }
 
 // Resolve implements [idempotency.Store].
 func (s *Store) Resolve(ctx context.Context, key string, old idempotency.Record, result []byte) error {
-	return asHolder("resolve", s.settle(ctx, func(tx *sql.Tx, now time.Time) error {
+	return asHolder("resolve", s.settle(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
 		rec, err := s.peekTx(ctx, tx, []byte(key), now)
 		switch {
 		case err != nil:
@@ -487,8 +485,8 @@ func one(res sql.Result, err error) error {
 }
 
 // settle is write, but the change is sure to last once it returns nil.
-func (s *Store) settle(ctx context.Context, fn func(tx *sql.Tx, now time.Time) error) error {
-	if err := s.write(ctx, fn); err != nil {
+func (s *Store) settle(ctx context.Context, do change) error {
+	if err := s.write(ctx, do); err != nil {
 		return err
 	}
 	return s.log.sync()

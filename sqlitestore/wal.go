@@ -27,7 +27,8 @@ type wal struct {
 	path     string
 	syncFile func(path string) error
 
-	turn sync.Mutex // held while syncing, and guards the next two
+	turn sync.Mutex // held while syncing, and guards the next three
+	file logFile
 	took time.Duration
 	many bool // the last sync served more than one caller
 
@@ -87,6 +88,12 @@ func (l *wal) sync() error {
 	return err
 }
 
+func (l *wal) close() {
+	l.turn.Lock()
+	defer l.turn.Unlock()
+	l.file.close()
+}
+
 // failed returns the error of a sync that failed.
 func (l *wal) failed() error {
 	l.mu.Lock()
@@ -97,19 +104,42 @@ func (l *wal) failed() error {
 	return nil
 }
 
-// syncFile syncs the log. It opens it anew each time, because SQLite deletes the
-// log when the last connection closes, and may start another. That does not touch
+// logFile is the log as an open file. Syncing and closing it does not touch
 // SQLite's locks, which are on other files.
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+type logFile struct {
+	f    *os.File
+	info fs.FileInfo
+}
+
+// sync syncs the log at path.
+func (l *logFile) sync(path string) error {
+	// SQLite deletes the log when the last connection closes, and may start
+	// another one.
+	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // SQLite has put all of it in the database, and synced that
+		return nil // all of it is in the database, and synced
 	}
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return f.Sync()
+	if l.f == nil || !os.SameFile(info, l.info) {
+		l.close()
+		if l.f, err = os.OpenFile(path, os.O_RDWR, 0); err != nil {
+			l.f = nil
+			return err
+		}
+		if l.info, err = l.f.Stat(); err != nil {
+			return err
+		}
+	}
+	return l.f.Sync()
+}
+
+func (l *logFile) close() {
+	if l.f != nil {
+		l.f.Close()
+		l.f = nil
+	}
 }
 
 // maxReaders is how many callers can look at once.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/ashwingopalsamy/mcp-idempotency/sqlitestore"
 )
 
 // Whatever a caller has been told must still be so after a power cut, which
@@ -263,6 +264,30 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 		}
 		if want := 50 * (1 - i/32); left != want {
 			t.Fatalf("%d expired rows after %d calls, want %d", left, i+1, want)
+		}
+	}
+}
+
+// SQLite deletes its log when nobody has the file open, and starts another. A sync
+// must be of the one in use.
+func TestSyncFollowsTheLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	var synced func() string
+	sync := sqlitestore.SyncLog(&synced)
+	for _, want := range []string{"first", "second"} {
+		if err := errors.Join(os.RemoveAll(path), sync(path)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := sync(path); err != nil {
+				t.Fatal(err)
+			}
+			if got := synced(); got != want {
+				t.Errorf("synced the %s log, want the %s", got, want)
+			}
 		}
 	}
 }
