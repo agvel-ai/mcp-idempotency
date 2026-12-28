@@ -28,7 +28,7 @@ type mutant struct {
 	pkg, run string // the tests that should fail
 }
 
-const sqlite, pg = "./sqlitestore", "./postgresstore"
+const sqlite, pg, file = "./sqlitestore", "./postgresstore", "./filestore"
 
 var mutants = []mutant{
 	{"a vanished one-shot call is run again", "server.go",
@@ -86,6 +86,23 @@ var mutants = []mutant{
 	{"sql: a rolled back tool is reported as done", "internal/sqltx/sqltx.go", "	case committed:\n		return nil", "	case committed || true:\n		return nil", sqlite, "TestTxStore"},
 	{"kill: the claim is committed before the effect", "sqlitestore/sqlitestore.go", "	rec, err = s.claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)", "	rec, err = s.claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)\n	tx.Commit()", "./internal/killtest", "KilledAtEachPoint/sqlite/transfer"},
 
+	{"file: callers are told before the disk has it", "filestore/log.go", "	if err := s.syncFile(seg.f); err != nil {\n		return err\n	}\n", "", file, "PowerCut"},
+	{"file: a new file is not sure to be found", "filestore/log.go", "errors.Join(s.syncFile(g.f), s.syncDir(s.dir))", "s.syncFile(g.f)", file, "PowerCut"},
+	{"file: a duplicate is told before the disk has it", "filestore/filestore.go", "if s.synced.Load() < block {", "if s.synced.Load() < block && false {", file, "DoneWaits"},
+	{"file: a stale holder can finish", "filestore/filestore.go", "r == nil || r.done || r.token() != token", "r == nil || r.done", file, "TestStore"},
+	{"file: a retry takes a key from a live call", "filestore/filestore.go", "if state != idempotency.Lapsed || ", "if state == idempotency.Done || ", file, "TestStore"},
+	{"file: another call takes over a lapsed key", "filestore/filestore.go", " || old.fingerprint != fingerprint {", " {", file, "TestStore"},
+	{"file: a takeover is not reported", "filestore/filestore.go", "rec.TakenOver, rec.Vanished = true, old.fence", "", file, "TestStore"},
+	{"file: two callers settle the same outcome", "filestore/filestore.go", " || r.off != off {", " || r.off != off && false {", file, "TestStore"},
+	{"file: a wrong result is returned", "filestore/filestore.go", "!= sum {", "!= sum && false {", file, "DamagedResult"},
+	{"file: a damaged log is used", "filestore/log.go", "s.seq+uint64(len(rest))); ok {", "s.seq+uint64(len(rest))); ok && false {", file, "DamagedLog"},
+	{"file: an incomplete write stays in the log", "filestore/log.go", "	if len(rest) > 0 {\n		// Once", "	if false {\n		// Once", file, "CutOff"},
+	{"file: a released key comes back", "filestore/log.go", "			delete(s.records, key)\n			continue\n", "			continue\n", file, "LikeMemoryStore"},
+	{"file: keys that are needed are deleted", "filestore/log.go", " || now.UnixMicro() < old.forget {", " {", file, "Segments"},
+	{"file: the last fence is deleted", "filestore/log.go", "s.segs[1].f == nil || ", "", file, "Fences"},
+	{"file: old keys pile up in memory", "filestore/filestore.go", "	s.sweep(now)\n", "", file, "Forgotten"},
+	{"file: old files pile up", "filestore/log.go", "	return s.deleteOld(time.Now())\n", "	return nil\n", file, "Forgotten"},
+	{"file: two processes share it", "filestore/log.go", "syscall.LOCK_EX|", "syscall.LOCK_SH|", file, "OneProcess"},
 	{"postgres: two calls can claim a key at once", "postgresstore/postgresstore.go", "	if !locked {", "	if false {", pg, "TestStore|TestTxStore"},
 	{"postgres: a lookup misses a running transaction", "postgresstore/postgresstore.go", "			if !free {", "			if false {", pg, "TestTxStore"},
 	{"postgres: another call's commit counts as this one's", "postgresstore/postgresstore.go", "if r.token != rec.Token {", "if false {", pg, "Stalled"},
