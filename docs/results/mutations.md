@@ -50,11 +50,37 @@ library, and the tests that failed because of it.
 | sqlite: a duplicate of a transaction is told before the sync | `DuplicateOfTransaction` (never ends) |
 | sqlite: one change that fails takes others with it | `TestOneChangeFailsAlone` |
 | sqlite: a transaction begins after a failed sync | `TestFailedSyncIsFinal` |
+| sqlite: a call that got its key is refused as the store closes | `TestCloseDuringCalls` |
 | sqlite: a failed sync is forgotten | `TestFailedSyncIsFinal` |
 | sqlite: expired rows pile up | `TestExpiredRowsAreSwept` |
+| sqlite: only the first rows are swept | `TestExpiredRowsAreSwept` |
+| sqlite: the sweep never starts over | `TestExpiredRowsAreSwept` |
 | sql: the end of the request ends the transaction | `TestTxStore` |
 | sql: a rolled back tool is reported as done | `TestTxStore` |
 | kill: the claim is committed before the effect | `TestKilledAtEachPoint` |
+| file: callers are told before the disk has it | `TestPowerCut` |
+| file: a new file is not sure to be found | `TestPowerCut` |
+| file: a duplicate is told before the disk has it | `WaitsForTheDisk` (never ends) |
+| file: a key looks free before the disk has it | `TestLookupWaitsForTheDisk` |
+| file: a call that got its key is refused as the store closes | `TestCloseWhileWaiting` |
+| file: what a killed process wrote is taken for synced | `TestPowerCut` |
+| file: what a failed sync left is taken for written | `TestLastBlockIsWrittenAgain` |
+| file: a file that a killed process deleted comes back | `TestKilledWhileDeleting` |
+| file: a new directory is not sure to last | `TestNewDirectoryLasts` |
+| file: a stale holder can finish | `TestStore`, `TestStoreInManyFiles` |
+| file: a retry takes a key from a live call | `TestStore`, `TestStoreInManyFiles` |
+| file: another call takes over a lapsed key | `TestStore`, `TestStoreInManyFiles` |
+| file: a takeover is not reported | `TestStore`, `TestStoreInManyFiles` |
+| file: two callers settle the same outcome | `TestStore`, `TestStoreInManyFiles` |
+| file: a wrong result is returned | `TestDamagedResult` |
+| file: a damaged log is used | `TestDamagedLog` |
+| file: an incomplete write stays in the log | `TestIncompleteBlockIsCutOff` |
+| file: a released key comes back | `TestLikeMemoryStore` |
+| file: keys that are needed are deleted | `TestSegments` |
+| file: the last fence is deleted | `TestFencesOutliveTheirKeys` |
+| file: old keys pile up in memory | `TestOldKeysAreForgotten` |
+| file: old files pile up | `TestOldKeysAreForgotten` |
+| file: two processes share it | `TestOneProcessAtATime` |
 | postgres: two calls can claim a key at once | `TestTxStore` |
 | postgres: a lookup misses a running transaction | `TestTxStore` (never ends) |
 | postgres: another call's commit counts as this one's | `TestStalledTransactionIsEnded` |

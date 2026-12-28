@@ -117,7 +117,8 @@ not. `Transactional` has no such row: there is no moment between acting and stor
 balancer. The first kills itself with `SIGKILL` at the given point of its first call.
 The client keeps its key and retries, and the second server answers. A provider in
 the test process, or a table in the store's database, counts what happened. The
-results are the same on SQLite, PostgreSQL 14 and PostgreSQL 18:
+results are the same on SQLite, PostgreSQL 14, PostgreSQL 18 and, for the three tools
+it can serve, `filestore`:
 
 | tool | before the claim | before it acts | after it acts | before the response |
 |---|---|---|---|---|
@@ -135,12 +136,12 @@ callers make 60 calls to each tool ([raw](results/kills.txt)):
 | tool | calls | succeeded | outcome unknown | acted twice, or a false answer |
 |---|---:|---:|---:|---:|
 | `Transactional` | 240 | 240 | 0 | 0 |
-| `Repeatable`, provider acts once per key | 240 | 240 | 0 | 0 |
-| `OneShot`, `Check` asks the provider | 240 | 240 | 0 | 0 |
-| `OneShot` | 240 | 239 | 1 | 0 |
+| `Repeatable`, provider acts once per key | 360 | 360 | 0 | 0 |
+| `OneShot`, `Check` asks the provider | 360 | 360 | 0 | 0 |
+| `OneShot` | 360 | 354 | 6 | 0 |
 
-That is four runs: SQLite twice, PostgreSQL 14 and PostgreSQL 18, with 103 servers
-killed.
+That is six runs: SQLite twice, `filestore` twice (without the `Transactional` tool),
+PostgreSQL 14 and PostgreSQL 18, with 159 servers killed.
 
 ### Every order of steps
 
@@ -171,7 +172,7 @@ servers do that.
 
 ### Would the tests notice?
 
-`internal/mutate` breaks 71 guarantees one at a time, for example by letting
+`internal/mutate` breaks 97 guarantees one at a time, for example by letting
 a stale holder finish or by committing a failed tool's writes, and runs the tests
 that should fail. All of them do ([list](results/mutations.md)).
 

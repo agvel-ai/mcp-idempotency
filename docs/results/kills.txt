@@ -9,26 +9,38 @@ Go 1.26, PostgreSQL 14, store: sqlite
   transfer {ok:60 unknown:0 lost:0 wrong:0}
   charge   {ok:60 unknown:0 lost:0 wrong:0}
   letter   {ok:60 unknown:0 lost:0 wrong:0}
-  mail     {ok:60 unknown:0 lost:0 wrong:0}
-  23 servers killed
+  mail     {ok:57 unknown:3 lost:0 wrong:0}
+  38 servers killed
 
 Go 1.26, PostgreSQL 14, store: postgres
   transfer {ok:60 unknown:0 lost:0 wrong:0}
   charge   {ok:60 unknown:0 lost:0 wrong:0}
   letter   {ok:60 unknown:0 lost:0 wrong:0}
+  mail     {ok:57 unknown:3 lost:0 wrong:0}
+  55 servers killed
+
+Go 1.26, PostgreSQL 14, store: file
+  charge   {ok:60 unknown:0 lost:0 wrong:0}
+  letter   {ok:60 unknown:0 lost:0 wrong:0}
   mail     {ok:60 unknown:0 lost:0 wrong:0}
-  21 servers killed
+  13 servers killed
 
 Go 1.27, PostgreSQL 18, store: sqlite
   transfer {ok:60 unknown:0 lost:0 wrong:0}
   charge   {ok:60 unknown:0 lost:0 wrong:0}
   letter   {ok:60 unknown:0 lost:0 wrong:0}
-  mail     {ok:59 unknown:1 lost:0 wrong:0}
-  40 servers killed
+  mail     {ok:60 unknown:0 lost:0 wrong:0}
+  17 servers killed
 
 Go 1.27, PostgreSQL 18, store: postgres
   transfer {ok:60 unknown:0 lost:0 wrong:0}
   charge   {ok:60 unknown:0 lost:0 wrong:0}
   letter   {ok:60 unknown:0 lost:0 wrong:0}
   mail     {ok:60 unknown:0 lost:0 wrong:0}
-  19 servers killed
+  20 servers killed
+
+Go 1.27, PostgreSQL 18, store: file
+  charge   {ok:60 unknown:0 lost:0 wrong:0}
+  letter   {ok:60 unknown:0 lost:0 wrong:0}
+  mail     {ok:60 unknown:0 lost:0 wrong:0}
+  16 servers killed

@@ -116,14 +116,14 @@ library the tool acts twice. With it:
 | `OneShot` with a `Check` | 1 effect, success | 1 effect, success | 1 effect, success |
 | `OneShot` | 1 effect, success | 0 effects, outcome unknown | 1 effect, outcome unknown |
 
-Killing and restarting servers at random, 103 times during 960 calls, gave no
+Killing and restarting servers at random, 159 times during 1,320 calls, gave no
 second effect and no false answer. The first three tools succeeded every time. Of
-the 240 calls to the `OneShot` tool, 1 ended as outcome unknown.
+the 360 calls to the `OneShot` tool, 6 ended as outcome unknown.
 
 **Every order of steps.** Another test runs two or three attempts at one call in
 every order their steps can take, with crashes, stalls and lost commits in
 between: 1,015,500 orders, none with a second effect or a false answer.
-71 deliberate breaks of the library check that these tests would notice.
+97 deliberate breaks of the library check that these tests would notice.
 
 **In a published study, against other tools' real code.** A
 [study](https://github.com/adamlahbib/mcp-retry-safety-replication) by someone else
