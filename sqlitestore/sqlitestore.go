@@ -203,7 +203,7 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 	rec, err := s.read.peek(ctx, []byte(key))
 	rec = due(rec, fingerprint)
 	if err == nil && rec.State == idempotency.Acquired {
-		err = s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+		err = s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) (err error) {
 			rec, err = s.claim(ctx, tx, []byte(key), fingerprint, now, lease, keep)
 			return err
 		})
@@ -386,7 +386,7 @@ func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, err
 	if err == nil && rec.State == idempotency.Free {
 		// A transaction may hold the key without anyone seeing it. There is
 		// none while this one has the write lock.
-		err = s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) error {
+		err = s.write(ctx, func(ctx context.Context, tx *sql.Tx, now time.Time) (err error) {
 			rec, err = s.peekTx(ctx, tx, []byte(key), now)
 			return err
 		})

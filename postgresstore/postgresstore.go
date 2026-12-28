@@ -306,7 +306,7 @@ func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, kee
 			return s.lostClaim(ctx, key, lease, keep, idempotency.Record{Fingerprint: fingerprint, Token: token}, err)
 		}
 	}
-	err = s.within(ctx, func(tx *sql.Tx) error {
+	err = s.within(ctx, func(tx *sql.Tx) (err error) {
 		rec, err = s.claim(ctx, tx, key, fingerprint, token, lease, keep)
 		return err
 	})
@@ -521,7 +521,7 @@ func (a auto) ExecContext(ctx context.Context, query string, args ...any) (res s
 	if !a.s.strict.Load() {
 		return a.s.db.ExecContext(ctx, query, args...)
 	}
-	err = a.s.within(ctx, func(tx *sql.Tx) error {
+	err = a.s.within(ctx, func(tx *sql.Tx) (err error) {
 		res, err = tx.ExecContext(ctx, query, args...)
 		return err
 	})
@@ -568,7 +568,7 @@ func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, err
 	r, err := s.peek(ctx, s.db, key, "")
 	if err == nil && r.State == idempotency.Free {
 		// A transaction may hold the key without anyone seeing its row.
-		err = s.within(ctx, func(tx *sql.Tx) error {
+		err = s.within(ctx, func(tx *sql.Tx) (err error) {
 			var free bool
 			if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, s.lockID(key)).Scan(&free); err != nil {
 				return err
