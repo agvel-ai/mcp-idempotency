@@ -35,19 +35,22 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 - A holder that stalled cannot overwrite its successor (fences).
 - A durable store records a claim before the tool runs, and a result before the
   caller gets it, or the result says `unrecorded`.
-- The wire contract in `README.md` (`_meta` names, statuses, error codes) is
+- The wire contract in `docs/REFERENCE.md` (`_meta` names, statuses, error codes) is
   public. So is the `Store` interface: every store passes `storetest`.
 
 ## Where things are
 
 | path | what |
 |---|---|
-| `server.go`, `tx.go` | `Dedupe`, effects, `Transactional` calls |
+| `server.go`, `call.go`, `tx.go` | `Dedupe` and its options, one keyed call from start to end, `Transactional` calls |
+| `renewal.go`, `result.go` | keeping a lease alive, storing and replaying results |
 | `client.go` | `Retry` |
 | `keys.go`, `errors.go`, `status.go` | keys and fingerprints, error codes, `StatusTool`, `ResolveOutcome` |
-| `store.go`, `storetest/` | the `Store` and `TxStore` interfaces, `MemoryStore`, their conformance suite |
+| `store.go`, `memory.go`, `storetest/` | the `Store` and `TxStore` interfaces, `MemoryStore`, the conformance suite |
+| `postgresstore/`, `sqlitestore/`, `filestore/` | the durable stores |
 | `internal/jcs`, `internal/onesync`, `internal/sqltx` | canonical JSON, shared disk syncs, shared SQL transactions |
 | `internal/killtest`, `internal/mutate`, `explore_test.go` | real kills, deliberate breaks, every order of steps |
+| `docs/REFERENCE.md` | handlers, client and server behaviour, the wire contract |
 | `docs/EVALUATION.md`, `docs/results/` | what has been measured, and the raw output |
 | `skills/mcp-idempotency/` | the skill for people who use the library |
 
