@@ -199,6 +199,22 @@ func TestDeepNesting(t *testing.T) {
 	}
 }
 
+// Long texts have an escape on every line, and must not cost the square of them.
+func TestManyEscapes(t *testing.T) {
+	in := `{"text":"` + strings.Repeat(`\n\"\\`, 1<<20) + `"}`
+	began := time.Now()
+	got, err := Transform([]byte(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(began); d > 3*time.Second {
+		t.Errorf("took %v", d)
+	}
+	if string(got) != in {
+		t.Error("wrong result")
+	}
+}
+
 func TestStringEscapes(t *testing.T) {
 	in := "a\"b\\c\b\f\n\r\t\x01\x1f é € 😀   � end"
 	got := string(appendString(nil, []byte(in)))

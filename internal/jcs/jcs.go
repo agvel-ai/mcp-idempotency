@@ -107,11 +107,14 @@ func (w *writer) index() {
 
 // closing returns the position of the quote that ends the string at pos.
 func (w *writer) closing(pos int) int {
+	quote := pos // the next one, once it is past i
 	for i := pos + 1; ; i += 2 {
-		n := bytes.IndexByte(w.in[i:], '"')
-		esc := bytes.IndexByte(w.in[i:i+n], '\\')
+		if quote < i {
+			quote = i + bytes.IndexByte(w.in[i:], '"')
+		}
+		esc := bytes.IndexByte(w.in[i:quote], '\\')
 		if esc < 0 {
-			return i + n
+			return quote
 		}
 		i += esc // and past what it escapes
 	}
