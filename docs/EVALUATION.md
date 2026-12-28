@@ -33,9 +33,8 @@ Each instrument is aimed at a different way to be wrong.
 
 The numbers from `cmd/rivalbench` come from **models**, not from the rivals' code. Each model
 is a small Go reimplementation of the policy read from the rival's source at a
-pinned commit, with file and line references in `cmd/rivalbench/servers.go`
-and `clients.go`. A model can be wrong where the
-source is subtle; each row should be read as "this policy, as read", not as a
+pinned commit, with file and line references in that tool's file in `cmd/rivalbench`.
+A model can be wrong where the source is subtle; each row should be read as "this policy, as read", not as a
 verdict on the project.
 
 Rivals, at the commits read:
