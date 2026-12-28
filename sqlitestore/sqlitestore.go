@@ -329,7 +329,7 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 	}
 	c.Settle = func(ctx context.Context, result []byte) (bool, error) {
 		err := s.Complete(ctx, key, rec.Token, result, keep)
-		if err != idempotency.ErrNotHolder {
+		if !errors.Is(err, idempotency.ErrNotHolder) {
 			return err == nil, err
 		}
 		var done bool
@@ -519,7 +519,7 @@ func (s *Store) settle(ctx context.Context, do change) error {
 }
 
 func asHolder(op string, err error) error {
-	if err == idempotency.ErrNotHolder {
+	if errors.Is(err, idempotency.ErrNotHolder) {
 		return err
 	}
 	return wrap(op, err)

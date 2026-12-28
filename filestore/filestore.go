@@ -366,7 +366,7 @@ func (s *Store) Wait(key string) <-chan struct{} {
 }
 
 func wrap(op string, err error) error {
-	if err == nil || err == idempotency.ErrNotHolder {
+	if err == nil || errors.Is(err, idempotency.ErrNotHolder) {
 		return err
 	}
 	return fmt.Errorf("filestore: %s: %w", op, err)

@@ -140,7 +140,7 @@ func after(param string) string {
 }
 
 func wrap(op string, err error) error {
-	if err == nil || err == idempotency.ErrNotHolder {
+	if err == nil || errors.Is(err, idempotency.ErrNotHolder) {
 		return err
 	}
 	return fmt.Errorf("postgresstore: %s: %w", op, err)

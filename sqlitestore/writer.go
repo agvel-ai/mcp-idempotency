@@ -135,7 +135,7 @@ func (w *writer) apply(tx *sql.Tx, jobs []*job) error {
 	now := time.Now()
 	for _, j := range jobs {
 		// A change that finds its key in other hands has changed nothing. Any
-		// other error may leave it half made.
+		// other error, even one that wraps this one, may leave it half made.
 		if j.err = j.do(w.ctx, tx, now); j.err != nil && j.err != idempotency.ErrNotHolder {
 			tx.Rollback()
 			return j.err
