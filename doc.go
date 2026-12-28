@@ -15,9 +15,10 @@
 //     the key, so the caller can reconcile later instead of guessing.
 //
 //   - [Dedupe] is server receiving middleware. A tools/call that carries a key
-//     runs at most once per key while its record lives: concurrent duplicates
-//     wait for the first and get its result, later duplicates get the stored
-//     result, and a key reused with different arguments is rejected.
+//     has at most one run at a time, and none once a result is stored:
+//     concurrent duplicates wait for the first and get its result, later
+//     duplicates get the stored result, and a key reused with different
+//     arguments is rejected.
 //
 // What can be promised when a server dies in the middle of a call depends on
 // what the tool does, so [DedupeOptions].Effects says it for each tool:

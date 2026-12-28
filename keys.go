@@ -30,6 +30,8 @@ const MetaStatus = "idempotency-status"
 // Values of [MetaStatus].
 const (
 	StatusExecuted = "executed"
+	// StatusReplayed: the stored result of an earlier call, or what
+	// [DedupeOptions.Check] or [ResolveOutcome] found out about it.
 	StatusReplayed = "replayed"
 	// StatusReleased: the call's result is not kept (see
 	// [DedupeOptions.Cache]), mostly because the tool says it did nothing. A

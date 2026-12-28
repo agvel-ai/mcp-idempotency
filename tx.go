@@ -140,7 +140,7 @@ func (c *call) rollBack(ctx context.Context, tx Tx, outcome string, then error) 
 		c.event("unknown")
 		return c.unknown("ended its transaction itself and then failed")
 	}
-	return c.inProgress("the call was rolled back, and another one with this key has begun")
+	return c.inProgress("the call failed, and another one with this key has begun")
 }
 
 func rolledBack(why string) error {
