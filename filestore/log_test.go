@@ -1046,14 +1046,15 @@ func TestKilledProcess(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		time.AfterFunc(time.Duration(100+30*round)*time.Millisecond, func() { cmd.Process.Kill() })
 		lines := 0
 		for sc := bufio.NewScanner(out); sc.Scan(); {
 			w := strings.Fields(sc.Text())
 			if len(w) != 3 || w[0] != "told" {
 				continue
 			}
-			lines++
+			if lines++; lines == 1 {
+				time.AfterFunc(time.Duration(20+30*round)*time.Millisecond, func() { cmd.Process.Kill() })
+			}
 			switch w[2] {
 			case "in-flight":
 				told[w[1]] = fact{state: idempotency.InFlight}
