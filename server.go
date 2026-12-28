@@ -234,21 +234,20 @@ func Dedupe(store Store, opts DedupeOptions) mcp.Middleware {
 				// Older clients learn capabilities from initialize, newer
 				// ones from server/discover.
 				res, err := next(ctx, method, req)
+				if err != nil {
+					return res, err
+				}
 				switch r := res.(type) {
 				case *mcp.InitializeResult:
-					if err == nil {
-						c := *r
-						c.Capabilities = advertise(r.Capabilities, opts.TTL)
-						return &c, nil
-					}
+					c := *r
+					c.Capabilities = advertise(r.Capabilities, opts.TTL)
+					return &c, nil
 				case *mcp.DiscoverResult:
-					if err == nil {
-						c := *r
-						c.Capabilities = advertise(r.Capabilities, opts.TTL)
-						return &c, nil
-					}
+					c := *r
+					c.Capabilities = advertise(r.Capabilities, opts.TTL)
+					return &c, nil
 				}
-				return res, err
+				return res, nil
 			case "tools/list":
 				res, err := next(ctx, method, req)
 				if lt, ok := res.(*mcp.ListToolsResult); ok && err == nil {
@@ -323,14 +322,10 @@ func advertise(caps *mcp.ServerCapabilities, ttl time.Duration) *mcp.ServerCapab
 	if caps != nil {
 		out = *caps
 	}
-	out.Experimental = maps.Clone(out.Experimental)
-	if out.Experimental == nil {
-		out.Experimental = map[string]any{}
-	}
-	out.Experimental[CapabilityKey] = map[string]any{
+	out.Experimental = with(out.Experimental, CapabilityKey, map[string]any{
 		"metaKey":    MetaKey,
 		"ttlSeconds": int64(ttl / time.Second),
-	}
+	})
 	return &out
 }
 
@@ -345,14 +340,18 @@ func markTools(lt *mcp.ListToolsResult, covers func(string) bool) *mcp.ListTools
 			continue
 		}
 		c := *t
-		c.Meta = maps.Clone(t.Meta)
-		if c.Meta == nil {
-			c.Meta = mcp.Meta{}
-		}
-		c.Meta[CapabilityKey] = map[string]any{"dedupe": true}
+		c.Meta = with(t.Meta, CapabilityKey, map[string]any{"dedupe": true})
 		out.Tools[i] = &c
 	}
 	return &out
+}
+
+// with returns a copy of m, which may be nil, in which key has value.
+func with[M ~map[string]any](m M, key string, value any) M {
+	out := make(M, len(m)+1)
+	maps.Copy(out, m)
+	out[key] = value
+	return out
 }
 
 // storeKey is what a store knows a key by. The scope's length keeps a scope
@@ -1003,18 +1002,21 @@ func decodeResult(b []byte) (*mcp.CallToolResult, error) {
 	return &r, nil
 }
 
+// retryHint is the data of a [CodeNotStarted] or [CodeInProgress] error.
+type retryHint struct {
+	RetryAfterMs int64 `json:"retryAfterMs"`
+}
+
 func withRetryAfter(code int64, retryAfter time.Duration, msg string) error {
-	data, _ := json.Marshal(map[string]int64{"retryAfterMs": retryAfter.Milliseconds()})
+	data, _ := json.Marshal(retryHint{retryAfter.Milliseconds()})
 	return &jsonrpc.Error{Code: code, Message: msg, Data: data}
 }
 
 // retryAfter reads the retryAfterMs hint from an error.
 func retryAfter(e *jsonrpc.Error) time.Duration {
-	var d struct {
-		RetryAfterMs int64 `json:"retryAfterMs"`
-	}
-	if len(e.Data) == 0 || json.Unmarshal(e.Data, &d) != nil || d.RetryAfterMs < 0 {
+	var hint retryHint
+	if len(e.Data) == 0 || json.Unmarshal(e.Data, &hint) != nil || hint.RetryAfterMs < 0 {
 		return 0
 	}
-	return time.Duration(d.RetryAfterMs) * time.Millisecond
+	return time.Duration(hint.RetryAfterMs) * time.Millisecond
 }

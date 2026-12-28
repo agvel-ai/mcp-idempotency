@@ -3,7 +3,6 @@ package idempotency
 import (
 	"context"
 	"errors"
-	"maps"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -320,11 +319,7 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 	if !tr.readOnly {
 		key = keyFor(ctx, p)
 		cp := *p
-		cp.Meta = maps.Clone(p.Meta)
-		if cp.Meta == nil {
-			cp.Meta = mcp.Meta{}
-		}
-		cp.Meta[MetaKey] = key
+		cp.Meta = with(p.Meta, MetaKey, key)
 		cs, ok := sess.(*mcp.ClientSession)
 		if !ok {
 			return next(ctx, method, req)
