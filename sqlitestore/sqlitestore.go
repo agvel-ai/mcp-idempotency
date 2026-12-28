@@ -142,8 +142,7 @@ func (s *Store) prepare(abs string) error {
 	if err := s.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
 		return err
 	}
-	s.log = &wal{path: file + "-wal"}
-	s.log.syncFile = s.log.file.sync
+	s.log = newWAL(file + "-wal")
 	if _, err := os.Stat(s.log.path); err != nil {
 		return err
 	}
@@ -188,7 +187,7 @@ func dsn(abs string) string {
 // Close closes the file. Keys stay in it.
 func (s *Store) Close() error {
 	s.writer.close()
-	s.log.close()
+	s.log.Stop(errClosed, s.log.file.close)
 	return errors.Join(s.read.close(), s.db.Close())
 }
 
@@ -209,7 +208,7 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 			return err
 		})
 		if err == nil && (rec.State == idempotency.Acquired || rec.State == idempotency.Done) {
-			err = s.log.sync()
+			err = s.log.Wait()
 		}
 	}
 	if err != nil {
@@ -293,7 +292,7 @@ func (s *Store) Begin(ctx context.Context, key, fingerprint string, _, keep time
 }
 
 func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Duration) (rec idempotency.Record, _ *sqltx.Claim, err error) {
-	if err := s.log.failed(); err != nil {
+	if err := s.log.Failed(); err != nil {
 		return rec, nil, err
 	}
 	conn, err := s.db.Conn(ctx)
@@ -311,7 +310,7 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 		conn.Close()
 		return rec, nil, err
 	}
-	c := &sqltx.Claim{Tx: tx, Sync: s.log.sync, End: sync.OnceFunc(func() { cancel(); g.stop(); conn.Close() })}
+	c := &sqltx.Claim{Tx: tx, Sync: s.log.Wait, End: sync.OnceFunc(func() { cancel(); g.stop(); conn.Close() })}
 	// The claim is a hold that has lapsed already. Nobody sees it, unless the
 	// tool commits on its own: then the key is found abandoned, not free.
 	rec, err = s.claim(ctx, tx, []byte(key), fingerprint, time.Now(), 0, keep)
@@ -321,7 +320,7 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 	if err != nil || rec.State != idempotency.Acquired {
 		c.Rollback()
 		if err == nil && rec.State == idempotency.Done {
-			err = s.log.sync() // the call that is done may still be waiting for it
+			err = s.log.Wait() // the call that is done may still be waiting for it
 		}
 		return rec, nil, err
 	}
@@ -339,7 +338,7 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 		case errors.Is(err, sql.ErrNoRows):
 			return false, nil
 		case done:
-			err = s.log.sync()
+			err = s.log.Wait()
 		}
 		return done, err
 	}
@@ -392,7 +391,7 @@ func (s *Store) Lookup(ctx context.Context, key string) (idempotency.Record, err
 			return err
 		})
 		if err == nil && rec.State == idempotency.Done {
-			err = s.log.sync()
+			err = s.log.Wait()
 		}
 	}
 	return rec, wrap("lookup", err)
@@ -447,7 +446,7 @@ func due(rec idempotency.Record, fingerprint string) idempotency.Record {
 // was stored, even if ctx ended in the meantime. If none is returned, the change
 // is there for all to see, but not yet sure to last.
 func (s *Store) write(ctx context.Context, do change) error {
-	if err := s.log.failed(); err != nil {
+	if err := s.log.Failed(); err != nil {
 		return err
 	}
 	return s.writer.do(ctx, do)
@@ -516,7 +515,7 @@ func (s *Store) settle(ctx context.Context, do change) error {
 	if err := s.write(ctx, do); err != nil {
 		return err
 	}
-	return s.log.sync()
+	return s.log.Wait()
 }
 
 func asHolder(op string, err error) error {

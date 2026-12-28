@@ -4,13 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency"
+	"github.com/ashwingopalsamy/mcp-idempotency/internal/onesync"
 )
 
 // wal makes commits last.
@@ -24,84 +23,17 @@ import (
 // which synchronous(NORMAL) guarantees, so a power cut never leaves more than some
 // of the last commits missing: ones nobody was told of.
 type wal struct {
+	onesync.Group
 	path     string
+	file     logFile
 	syncFile func(path string) error
-
-	turn sync.Mutex // held while syncing, and guards the next three
-	file logFile
-	took time.Duration
-	many bool // the last sync served more than one caller
-
-	mu   sync.Mutex // guards what follows
-	next *round     // the next sync, if someone waits for it already
-	err  error      // of the first sync that failed
 }
 
-// round is one sync and those who wait for it.
-type round struct {
-	over chan struct{}
-	n    int // how many wait, once no more can join
-	err  error
-}
-
-// sync waits until all that is committed now is on disk.
-func (l *wal) sync() error {
-	l.mu.Lock()
-	r := l.next
-	if r != nil {
-		r.n++
-		l.mu.Unlock()
-		<-r.over
-		return r.err
-	}
-	r = &round{over: make(chan struct{}), n: 1}
-	l.next = r
-	l.mu.Unlock()
-
-	l.turn.Lock() // more join in the meantime
-	defer l.turn.Unlock()
-	if pause := l.took / 6; l.many && pause > 100*time.Microsecond {
-		// Those the last sync let go are about to commit again. Without this
-		// pause they would miss this sync, and wait for the rest of it too. On a
-		// disk that takes 4 ms, 16 callers then get a third less done.
-		time.Sleep(pause)
-	}
-	l.mu.Lock()
-	l.next = nil // whoever comes now may have committed too late for this sync
-	err := l.err
-	l.mu.Unlock()
-	if err == nil {
-		began := time.Now()
-		err = l.syncFile(l.path)
-		l.took = time.Since(began)
-		l.many = r.n > 1
-	}
-	if err != nil {
-		// The system may have dropped what it could not write, and the next
-		// sync would not say so. Nothing here can be relied on any more.
-		l.mu.Lock()
-		l.err = err
-		l.mu.Unlock()
-	}
-	r.err = err
-	close(r.over)
-	return err
-}
-
-func (l *wal) close() {
-	l.turn.Lock()
-	defer l.turn.Unlock()
-	l.file.close()
-}
-
-// failed returns the error of a sync that failed.
-func (l *wal) failed() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.err != nil {
-		return fmt.Errorf("the file could not be synced to disk before: %w", l.err)
-	}
-	return nil
+func newWAL(path string) *wal {
+	l := &wal{path: path}
+	l.syncFile = l.file.sync
+	l.Sync = func() error { return l.syncFile(l.path) }
+	return l
 }
 
 // logFile is the log as an open file. Syncing and closing it does not touch
@@ -200,7 +132,7 @@ func (rs *readers) peek(ctx context.Context, key []byte) (rec idempotency.Record
 		return idempotency.Record{}, err
 	}
 	if version != r.synced {
-		if err := rs.log.sync(); err != nil {
+		if err := rs.log.Wait(); err != nil {
 			return idempotency.Record{}, err
 		}
 		r.synced = version
