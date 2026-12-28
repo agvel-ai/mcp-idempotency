@@ -334,6 +334,99 @@ func TestBadConnection(t *testing.T) {
 	}
 }
 
+// Another server gets the key between a claim that failed and its second try.
+func TestKeyTakenAfterBadConnection(t *testing.T) {
+	db := openDB(t)
+	other, table := newStore(t, db)
+	lossyDB, lossy := openLossy(t)
+	s, err := postgresstore.New(lossyDB, postgresstore.Options{Table: table})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	for i, want := range []idempotency.State{idempotency.InFlight, idempotency.Done, idempotency.Acquired} {
+		key := fmt.Sprint("k", i)
+		// A lapsed hold, since taking one over needs more than one statement.
+		if _, err := other.Acquire(ctx, key, "fp", 0, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		lossy.between = func() {
+			r, err := other.Acquire(ctx, key, "fp", time.Minute, time.Hour)
+			if err != nil || r.State != idempotency.Acquired || !r.TakenOver {
+				t.Errorf("the other server: %+v, %v", r, err)
+			}
+			switch want {
+			case idempotency.Done:
+				err = other.Complete(ctx, key, r.Token, []byte(`{}`), time.Hour)
+			case idempotency.Acquired:
+				err = other.Release(ctx, key, r.Token)
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		lossy.badTakeover.Store(true)
+		r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour)
+		if lossy.badTakeover.Load() || lossy.between != nil {
+			t.Fatal("no connection failed")
+		}
+		if err != nil || r.State != want || r.TakenOver {
+			t.Errorf("%v, not taken over: got %+v, %v", want, r, err)
+		}
+	}
+}
+
+// Acquire returns when its caller gives up, and does not leave the key held.
+func TestAcquireEndsWithContext(t *testing.T) {
+	db, lossy := openLossy(t)
+	s, table := newStore(t, db)
+	acquired(t, s, "first") // which also sweeps
+	giveUp := func(key string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		if r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour); err == nil {
+			t.Fatalf("Acquire: %+v", r)
+		}
+		if d := time.Since(began); d > time.Second {
+			t.Errorf("returned after %v", d)
+		}
+	}
+	free := func(key string) {
+		t.Helper()
+		for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+			r, err := s.Lookup(t.Context(), key)
+			if err == nil && r.State == idempotency.Free {
+				break
+			}
+			if time.Since(began) > 5*time.Second {
+				t.Fatalf("still %+v, %v", r, err)
+			}
+		}
+		acquired(t, s, key)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	giveUp("locked")
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	free("locked")
+
+	lossy.loseClaim.Store(true)
+	lossy.outage.Store(3)
+	giveUp("committed")
+	free("committed")
+}
+
 // When the database refuses a claim there is nothing to find out, so the error
 // comes at once.
 func TestRefusedClaimFailsAtOnce(t *testing.T) {
@@ -483,13 +576,16 @@ func TestLostAnswerToCommit(t *testing.T) {
 type lossyConnector struct {
 	driver.Connector
 	trips     atomic.Int64
+	loseClaim atomic.Bool  // lose the answer to the next claim in one statement
 	badSent   atomic.Bool  // the same, but report driver.ErrBadConn, as lib/pq does
 	badUnsent atomic.Bool  // report driver.ErrBadConn without running the next such claim
-	loseClaim atomic.Bool  // lose the answer to the next claim in one statement
 	lose      atomic.Bool  // lose the answer to the next commit
 	outage    atomic.Int64 // then fail to begin this many transactions
 	delay     atomic.Bool  // hold back the next claim until arrive
 	late      func(context.Context) error
+
+	badTakeover atomic.Bool // report driver.ErrBadConn for the next claim that takes more
+	between     func()      // called once that one's transaction is over
 }
 
 func openLossy(t *testing.T) (*sql.DB, *lossyConnector) {
@@ -537,6 +633,9 @@ func (c lossyConn) ExecContext(ctx context.Context, query string, args []driver.
 
 func (c lossyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.c.trips.Add(1)
+	if strings.HasPrefix(query, "INSERT INTO") && c.c.badTakeover.CompareAndSwap(true, false) {
+		return nil, driver.ErrBadConn
+	}
 	if !strings.HasPrefix(query, "WITH took") {
 		return c.Conn.QueryContext(ctx, query, args)
 	}
@@ -583,17 +682,26 @@ func (c lossyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 		return nil, errors.New("the database is starting up")
 	}
 	tx, err := c.Conn.BeginTx(ctx, opts)
-	return lossyTx{tx, &c.c.lose}, err
+	return lossyTx{tx, c.c}, err
 }
 
 type lossyTx struct {
 	driver.Tx
-	lose *atomic.Bool
+	c *lossyConnector
+}
+
+func (tx lossyTx) Rollback() error {
+	err := tx.Tx.Rollback()
+	if f := tx.c.between; f != nil && !tx.c.badTakeover.Load() {
+		tx.c.between = nil
+		f()
+	}
+	return err
 }
 
 func (tx lossyTx) Commit() error {
 	err := tx.Tx.Commit()
-	if err == nil && tx.lose.CompareAndSwap(true, false) {
+	if err == nil && tx.c.lose.CompareAndSwap(true, false) {
 		return errors.New("connection lost")
 	}
 	return err
@@ -679,6 +787,57 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 	}
 	if n := left(); n != 0 {
 		t.Errorf("%d expired rows after a server's first call", n)
+	}
+}
+
+// The place of a row is only unique within its partition.
+func TestSweepOfPartitions(t *testing.T) {
+	db := openDB(t)
+	table := fmt.Sprintf("keys_%d_parts", os.Getpid())
+	schema, err := postgresstore.Schema(postgresstore.Options{Table: table})
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema = strings.Replace(schema, "WITH (fillfactor = 70)", "PARTITION BY HASH (key)", 1)
+	for i := range 2 {
+		schema += fmt.Sprintf("CREATE TABLE %s_%d PARTITION OF %[1]s FOR VALUES WITH (MODULUS 2, REMAINDER %[2]d);\n", table, i)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Exec(`DROP TABLE ` + table) })
+	// One partition has only rows that must stay, the other only expired ones.
+	if _, err := db.Exec(`WITH k AS (SELECT convert_to('k' || i, 'UTF8') AS key FROM generate_series(1, 20000) AS i),
+			p AS (SELECT key, satisfies_hash_partition($1::text::regclass, 2, 0, key) AS stays FROM k)
+		INSERT INTO `+table+` (key, fingerprint, token, done, until, forget_at, result)
+		SELECT key, 'fp', '', true, t, t, '{}' FROM p, LATERAL (SELECT now() + CASE WHEN stays THEN interval '1 hour' ELSE interval '-1 hour' END AS t) AS x`, table); err != nil {
+		t.Fatal(err)
+	}
+	count := func(part int) (n int) {
+		t.Helper()
+		if err := db.QueryRow(fmt.Sprintf(`SELECT count(*) FROM %s_%d WHERE done`, table, part)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	kept, old := count(0), count(1)
+	if kept < 5000 || old < 5000 {
+		t.Fatalf("%d and %d rows", kept, old)
+	}
+	s, err := postgresstore.New(db, postgresstore.Options{Table: table})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 * 32 {
+		if err := s.Release(t.Context(), "a", acquired(t, s, "a").Token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(0); n != kept {
+		t.Errorf("%d of %d rows left that had to stay", n, kept)
+	}
+	if n := count(1); n != 0 {
+		t.Errorf("%d expired rows left", n)
 	}
 }
 

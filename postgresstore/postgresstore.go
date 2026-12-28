@@ -261,17 +261,19 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint, token s
 }
 
 // sweep deletes expired rows if it is this call's turn, but none that others are
-// looking at.
+// looking at. If the table has partitions, it sweeps the same pages of each.
 func (s *Store) sweep(ctx context.Context, db execer) error {
 	n := s.calls.Add(1)
 	if n%sweepEvery != 1 {
 		return nil
 	}
 	_, err := db.ExecContext(ctx, `WITH pages AS MATERIALIZED (
-			SELECT $1::bigint % (pg_relation_size($2::text::regclass) / current_setting('block_size')::bigint / $3::bigint + 1) * $3::bigint AS first
+			SELECT $1::bigint % (greatest(pg_relation_size($2::text::regclass), max(pg_relation_size(relid)))
+				/ current_setting('block_size')::bigint / $3::bigint + 1) * $3::bigint AS first
+			FROM pg_partition_tree($2::text::regclass)
 		)
-		DELETE FROM `+s.table+` WHERE ctid = ANY (ARRAY(
-			SELECT ctid FROM `+s.table+`
+		DELETE FROM `+s.table+` WHERE key = ANY (ARRAY(
+			SELECT key FROM `+s.table+`
 			WHERE ctid >= (SELECT format('(%s,0)', first) FROM pages)::tid AND ctid < (SELECT format('(%s,0)', first + $3::bigint) FROM pages)::tid
 				AND forget_at <= clock_timestamp() AND until <= clock_timestamp()
 			FOR UPDATE SKIP LOCKED))`, int64(n/sweepEvery), s.table, sweepPages)
@@ -303,7 +305,7 @@ func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, kee
 		case ok:
 			return rec, nil
 		case err != nil && !refused(err):
-			return s.lostClaim(ctx, key, fingerprint, token, lease, keep, err)
+			return s.lostClaim(ctx, key, lease, keep, idempotency.Record{Fingerprint: fingerprint, Token: token}, err)
 		}
 	}
 	err = s.within(ctx, func(tx *sql.Tx) error {
@@ -311,12 +313,7 @@ func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, kee
 		return err
 	})
 	if err != nil && rec.State == idempotency.Acquired {
-		held, err := s.lostClaim(ctx, key, fingerprint, token, lease, keep, err)
-		if err != nil {
-			return idempotency.Record{}, err
-		}
-		rec.Fence, rec.Now = held.Fence, held.Now
-		return rec, nil
+		return s.lostClaim(ctx, key, lease, keep, rec, err)
 	}
 	return rec, err
 }
@@ -353,28 +350,61 @@ func refused(err error) bool {
 const settleTimeout = 5 * time.Second
 
 // lostClaim finds out what became of a claim that failed with cause, which does
-// not say if it was committed. If it was, the call holds the key after all.
+// not say if it was committed. If it was, the call holds the key after all, as
+// was says.
 //
-// If not, it may still be on its way to the database. An expired row then keeps
-// it from taking the key for a call that has given up: a claim in one statement
-// does not touch a key that has a row.
+// If ctx ends, it returns at once, and the key is freed later if it was taken.
+func (s *Store) lostClaim(ctx context.Context, key string, lease, keep time.Duration, was idempotency.Record, cause error) (idempotency.Record, error) {
+	type answer struct {
+		rec idempotency.Record
+		err error
+	}
+	found := make(chan answer)
+	go func() {
+		settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+		defer cancel()
+		rec, err := s.findClaim(settle, ctx, key, lease, keep, was, cause)
+		select {
+		case found <- answer{rec, err}:
+		case <-ctx.Done():
+			if err == nil && rec.State == idempotency.Acquired {
+				s.Release(settle, key, rec.Token) // or the hold lapses
+			}
+		}
+	}()
+	select {
+	case a := <-found:
+		return a.rec, a.err
+	case <-ctx.Done():
+		return idempotency.Record{}, cause
+	}
+}
+
+// findClaim does the work of lostClaim, for a caller that is there until caller
+// ends.
 //
-// After [driver.ErrBadConn] it claims the key instead of giving up. Most often the
-// connection had died before the claim was sent, but not every driver says
-// so only then.
-func (s *Store) lostClaim(ctx context.Context, key, fingerprint, token string, lease, keep time.Duration, cause error) (idempotency.Record, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
-	defer cancel()
+// If the claim was not committed, it may still be on its way to the database. An
+// expired row then keeps it from taking the key for a call that has given up: a
+// claim in one statement does not touch a key that has a row.
+//
+// After [driver.ErrBadConn] it claims the key again instead of giving up. Most
+// often the connection had died before the claim was sent, but not every driver
+// says so only then.
+func (s *Store) findClaim(ctx, caller context.Context, key string, lease, keep time.Duration, was idempotency.Record, cause error) (idempotency.Record, error) {
 	var rec idempotency.Record
 	known := false
 	look := func(tx *sql.Tx, r row) (err error) {
-		if r.token == token {
-			rec = idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: token, Fence: r.Fence}
-			known = true
+		rec, known = idempotency.Record{}, false
+		if r.token == was.Token {
+			rec, known = was, true
+			rec.State, rec.Fence = idempotency.Acquired, r.Fence
 			return tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&rec.Now)
 		}
-		if errors.Is(cause, driver.ErrBadConn) {
-			rec, err = s.claim(ctx, tx, key, fingerprint, token, lease, keep)
+		if errors.Is(cause, driver.ErrBadConn) && caller.Err() == nil {
+			rec, err = s.claim(ctx, tx, key, was.Fingerprint, was.Token, lease, keep)
+			if rec.State == idempotency.Acquired {
+				was = rec // if this answer gets lost too
+			}
 			known = err == nil
 			return err
 		}
@@ -383,7 +413,7 @@ func (s *Store) lostClaim(ctx context.Context, key, fingerprint, token string, l
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
 			VALUES ($1, $2, $3, `+after("$4")+`, clock_timestamp())
-			ON CONFLICT (key) DO UPDATE SET until = excluded.until`, []byte(key), fingerprint, token, micros(time.Minute))
+			ON CONFLICT (key) DO UPDATE SET until = excluded.until`, []byte(key), was.Fingerprint, was.Token, micros(time.Minute))
 		return err
 	}
 	// What lost the answer may take a moment to pass.
