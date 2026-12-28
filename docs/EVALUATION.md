@@ -137,9 +137,9 @@ callers make 60 calls to each tool ([raw](results/kills.txt)):
 | `Transactional` | 240 | 240 | 0 | 0 |
 | `Repeatable`, provider acts once per key | 240 | 240 | 0 | 0 |
 | `OneShot`, `Check` asks the provider | 240 | 240 | 0 | 0 |
-| `OneShot` | 240 | 227 | 13 | 0 |
+| `OneShot` | 240 | 239 | 1 | 0 |
 
-That is four runs: SQLite twice, PostgreSQL 14 and PostgreSQL 18, with 152 servers
+That is four runs: SQLite twice, PostgreSQL 14 and PostgreSQL 18, with 103 servers
 killed.
 
 ### Every order of steps
@@ -171,7 +171,7 @@ servers do that.
 
 ### Would the tests notice?
 
-`internal/mutate` breaks 49 guarantees one at a time, for example by letting
+`internal/mutate` breaks 71 guarantees one at a time, for example by letting
 a stale holder finish or by committing a failed tool's writes, and runs the tests
 that should fail. All of them do ([list](results/mutations.md)).
 
@@ -351,6 +351,22 @@ PostgreSQL, and then attacked the fixes.
 | a result that said "nothing done, try again" was marked "executed" | marked `released` | `TestEveryInterleaving` |
 | the second run of a `Repeatable` tool said "nothing done", which freed the key although the first run had acted | the key stays taken | `TestPartialFailure` |
 | the store failed just before the tool ran: the key was kept for a call that never ran | the key is given back | `TestStoreFailsBeforeTool` |
+
+A fourth review attacked the library after it was made faster, and then attacked the
+fixes. Most of these breaks came with the changes for speed.
+
+| break | now | test |
+|---|---|---|
+| the connection failed during a claim, the claim was made again, and another server had taken the key in between: both ran the tool | what the second claim finds is the answer | `TestKeyTakenAfterBadConnection` |
+| a retry took over the key of a vanished call and then gave up; the key was freed, so the next retry ran the tool without knowing of the vanished call | the key keeps its trace | `TestAcquireEndsWithContext` |
+| PostgreSQL's `Acquire` went on for up to 5 seconds after its caller had given up | it returns at once, and what it took is given back later | `TestAcquireEndsWithContext` |
+| on a partitioned table, clearing old keys deleted finished ones in other partitions | rows are deleted by key | `TestSweepOfPartitions` |
+| a duplicate of a `Transactional` call on SQLite was told of its commit before the disk had it | it waits for the disk too | `TestDuplicateOfTransactionWaitsForSync` |
+| after a failed sync to disk, `Transactional` tools still ran | refused, like all others | `TestFailedSyncIsFinal` |
+| one change that failed took others in its SQLite transaction with it | each is tried again on its own | `TestOneChangeFailsAlone` |
+| fingerprinting a long text cost the square of its line breaks: 12 seconds for 1 MB | time grows with length only | `TestManyEscapes` |
+| after a lost connection, some drivers report that nothing was sent when it was, which left a key held by nobody | the store finds out | `TestBadConnection` |
+| with a stricter default isolation level in PostgreSQL, calls that met failed | the store asks for the level it needs | `TestStrictDefaultIsolation` |
 
 One finding is documented instead of fixed: if you change a tool's effect, calls that
 vanished before are treated by the new one.

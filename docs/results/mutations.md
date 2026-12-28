@@ -43,6 +43,15 @@ library, and the tests that failed because of it.
 | sqlite: fences start again | `TestStore` |
 | sqlite: a stale holder can finish | `TestStore` |
 | sqlite: a lookup misses a running transaction | `TestTxStore` |
+| sqlite: callers are told before the disk has it | `TestPowerCut` |
+| sqlite: a sync counts for commits made after it began | `TestLateCommitWaitsForItsOwnSync` |
+| sqlite: a tool's writes are not synced | `TestPowerCut` |
+| sqlite: a result is told before its call has synced it | `TestDoneIsSyncedBeforeAnyoneIsTold` |
+| sqlite: a duplicate of a transaction is told before the sync | `DuplicateOfTransaction` (never ends) |
+| sqlite: one change that fails takes others with it | `TestOneChangeFailsAlone` |
+| sqlite: a transaction begins after a failed sync | `TestFailedSyncIsFinal` |
+| sqlite: a failed sync is forgotten | `TestFailedSyncIsFinal` |
+| sqlite: expired rows pile up | `TestExpiredRowsAreSwept` |
 | sql: the end of the request ends the transaction | `TestTxStore` |
 | sql: a rolled back tool is reported as done | `TestTxStore` |
 | kill: the claim is committed before the effect | `TestKilledAtEachPoint` |
@@ -52,5 +61,18 @@ library, and the tests that failed because of it.
 | postgres: a stalled transaction holds its key for good | `Stalled` (never ends) |
 | postgres: a lost answer to a commit is not looked up | `TestTxStore`, `TestLostAnswerToCommit` |
 | postgres: a lost answer to a claim leaves the key held | `TestLostAnswerToCommit` |
+| postgres: a quick claim ignores a running transaction | `TestTxStore` (never ends) |
+| postgres: a lapsed hold looks live | `TestStore` |
+| postgres: a claim that arrives late holds the key | `TestLateClaimTakesNothing` |
+| postgres: a sweep lets a late claim through | `TestLateClaimTakesNothing` |
+| postgres: a bad connection means that nothing was sent | `TestBadConnection` |
+| postgres: a key that another server took after a bad connection is held twice | `TestBadConnection`, `TestKeyTakenAfterBadConnection` |
+| postgres: Acquire outlasts its context | `EndsWithContext` (never ends) |
+| postgres: a claim that nobody waits for keeps the key | `TestAcquireEndsWithContext` |
+| postgres: a caller that gives up erases a vanished call | `TestAcquireEndsWithContext` |
+| postgres: a sweep mixes up partitions | `TestSweepOfPartitions` |
+| postgres: a refused claim is looked for | `TestRefusedClaimFailsAtOnce` |
+| postgres: a strict default is not noticed | `TestStrictDefaultIsolation` |
 | postgres: a resolve overwrites whatever is there | `TestStore` |
 | postgres: expired rows pile up | `TestExpiredRowsAreSwept` |
+| postgres: only the first pages are swept | `TestExpiredRowsAreSwept` |

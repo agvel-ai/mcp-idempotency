@@ -115,14 +115,14 @@ library the tool acts twice. With it:
 | `OneShot` with a `Check` | 1 effect, success | 1 effect, success | 1 effect, success |
 | `OneShot` | 1 effect, success | 0 effects, outcome unknown | 1 effect, outcome unknown |
 
-Killing and restarting servers at random, 152 times during 960 calls, gave no
+Killing and restarting servers at random, 103 times during 960 calls, gave no
 second effect and no false answer. The first three tools succeeded every time. Of
-the 240 calls to the `OneShot` tool, 13 ended as outcome unknown.
+the 240 calls to the `OneShot` tool, 1 ended as outcome unknown.
 
 **Every order of steps.** Another test runs two or three attempts at one call in
 every order their steps can take, with crashes, stalls and lost commits in
 between: 1,015,500 orders, none with a second effect or a false answer.
-49 deliberate breaks of the library check that these tests would notice.
+71 deliberate breaks of the library check that these tests would notice.
 
 **In a published study, against other tools' real code.** A
 [study](https://github.com/adamlahbib/mcp-retry-safety-replication) by someone else
@@ -302,10 +302,10 @@ Every store forgets a key `TTL` after its call ended, or after its holder
 vanished. `MemoryStore` also bounds itself with `MaxEntries`: past it, new keys get
 `ErrStoreFull`.
 
-Processes that share a `sqlitestore` file take turns to write, so a busy file makes
-calls wait. Only the call's context bounds the whole wait: callers in one process queue
-first, and then each waits up to 5 seconds for the other process. A new call that
-gives up is answered as not started.
+Calls in one process share their writes to a `sqlitestore` file and their syncs to disk.
+A `Transactional` tool has the file to itself while it runs, and processes that share a
+file take turns, each waiting up to 5 seconds for the other. A call waits for its turn
+until its context ends, and is then answered as not started.
 
 ## Wire contract
 
