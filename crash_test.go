@@ -2,7 +2,6 @@ package idempotency
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -63,10 +62,10 @@ func (s *deadProcessStore) Release(ctx context.Context, key, token string) error
 	return s.MemoryStore.Release(ctx, key, token)
 }
 
-// TestCrashPoints kills the first attempt's process at each point of a call's
-// life, lets its lease lapse, and retries with the same key. It checks, for
-// each takeover policy and kind of handler, how many times the side effect
-// happened and what the caller was told.
+// TestCrashPoints kills the first attempt's process at each point of a call,
+// lets its lease lapse and retries with the same key. For each effect and kind
+// of handler it checks how often the side effect happened and what the retry was
+// told.
 func TestCrashPoints(t *testing.T) {
 	type handlerKind string
 	const (
@@ -82,16 +81,16 @@ func TestCrashPoints(t *testing.T) {
 				pname := map[Effect]string{OneShot: "one-shot", Repeatable: "repeatable"}[policy]
 				table = append(table, fmt.Sprintf("| %-10s | %-9s | %-14s | %d | %s |", pname, kind, point, effects, told))
 
-				// Invariants. With the default policy nothing ever acts
-				// twice. With rerun, only a handler that is not key-aware
-				// can, and only when it died after acting.
+				// With OneShot nothing ever acts twice. With Repeatable only a
+				// handler that is not key-aware can, and only when it died
+				// after acting.
 				dup := effects > 1
 				switch {
 				case policy == OneShot && dup,
 					policy == Repeatable && kind == keyed && dup:
 					t.Errorf("%s/%s/%s: side effect ran %d times", pname, kind, point, effects)
 				case policy == Repeatable && kind == naive && point == "after-effect" && !dup:
-					t.Errorf("rerun/naive/after-effect: want the documented duplicate, got %d effect(s)", effects)
+					t.Errorf("repeatable/naive/after-effect: want the documented duplicate, got %d effect(s)", effects)
 				}
 				if effects == 0 && told == "executed" {
 					t.Errorf("%s/%s/%s: told executed but nothing ran", pname, kind, point)
@@ -131,8 +130,7 @@ func crashOnce(t *testing.T, policy Effect, keyAware bool, point string) (effect
 	}
 	mw := Dedupe(store, DedupeOptions{Scope: SingleTenant, Lease: 10 * time.Second,
 		InFlightWait: 10 * time.Millisecond, Effects: map[string]Effect{"charge": policy}})(handler)
-	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge",
-		Arguments: json.RawMessage(`{"order_id":"o1"}`), Meta: mcp.Meta{MetaKey: "k1"}}}
+	req := rawCall("charge", "k1", `{"order_id":"o1"}`)
 	ctx := t.Context()
 
 	switch point {
@@ -163,11 +161,11 @@ func crashOnce(t *testing.T, policy Effect, keyAware bool, point string) (effect
 	clockMu.Unlock()
 
 	res, err := mw(ctx, "tools/call", req)
-	var we *jsonrpc.Error
+	we, ok := errors.AsType[*jsonrpc.Error](err)
 	switch {
 	case err == nil:
 		told = fmt.Sprint(res.(*mcp.CallToolResult).Meta[MetaStatus])
-	case errors.As(err, &we) && we.Code == CodeOutcomeUnknown:
+	case ok && we.Code == CodeOutcomeUnknown:
 		told = "outcome unknown"
 	default:
 		told = err.Error()

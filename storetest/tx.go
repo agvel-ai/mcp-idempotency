@@ -53,7 +53,7 @@ func RunTx(t *testing.T, newStore func(t *testing.T) (idempotency.TxStore, Effec
 
 func begin(t *testing.T, s idempotency.TxStore, key string) (idempotency.Record, idempotency.Tx) {
 	t.Helper()
-	r, tx, err := s.Begin(ctx, key, "fp", time.Minute, ttl)
+	r, tx, err := s.Begin(t.Context(), key, "fp", time.Minute, ttl)
 	if err != nil {
 		t.Fatalf("Begin(%q): %v", key, err)
 	}
@@ -65,7 +65,7 @@ func begin(t *testing.T, s idempotency.TxStore, key string) (idempotency.Record,
 
 func insert(t *testing.T, tx idempotency.Tx, e Effects) {
 	t.Helper()
-	if _, err := tx.SQL().ExecContext(ctx, e.Insert); err != nil {
+	if _, err := tx.SQL().ExecContext(t.Context(), e.Insert); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -78,6 +78,7 @@ func effects(t *testing.T, e Effects, want int) {
 }
 
 func commitKeepsBoth(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	_, tx := begin(t, s, "k")
 	insert(t, tx, e)
 	if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
@@ -104,6 +105,7 @@ func rollbackKeepsNeither(t *testing.T, s idempotency.TxStore, e Effects) {
 }
 
 func undoKeepsResult(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	_, tx := begin(t, s, "k")
 	insert(t, tx, e)
 	if err := tx.Undo(ctx); err != nil {
@@ -117,6 +119,7 @@ func undoKeepsResult(t *testing.T, s idempotency.TxStore, e Effects) {
 }
 
 func undoAfterFailure(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	_, tx := begin(t, s, "k")
 	insert(t, tx, e)
 	if _, err := tx.SQL().ExecContext(ctx, e.Broken); err == nil {
@@ -133,6 +136,7 @@ func undoAfterFailure(t *testing.T, s idempotency.TxStore, e Effects) {
 }
 
 func contextEndsOnlyTheWait(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	bctx, cancel := context.WithCancel(ctx)
 	r, tx, err := s.Begin(bctx, "k", "fp", time.Minute, ttl)
 	if err != nil || r.State != idempotency.Acquired {
@@ -149,6 +153,7 @@ func contextEndsOnlyTheWait(t *testing.T, s idempotency.TxStore, e Effects) {
 }
 
 func duplicateDoesNotRun(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	_, tx := begin(t, s, "k")
 	insert(t, tx, e)
 	// Depending on the database, a duplicate is told at once or has to wait.
@@ -176,7 +181,7 @@ func waitsOrSays(ctx context.Context, r idempotency.Record, err error) bool {
 func lookupSeesHolder(t *testing.T, s idempotency.TxStore, e Effects) {
 	_, tx := begin(t, s, "k")
 	insert(t, tx, e)
-	lctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	lctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	if r, err := s.Lookup(lctx, "k"); !waitsOrSays(lctx, r, err) {
 		t.Fatalf("Lookup while a transaction holds the key: %v, %v", r.State, err)
@@ -188,6 +193,7 @@ func lookupSeesHolder(t *testing.T, s idempotency.TxStore, e Effects) {
 // A tool that commits by itself has acted. Its result is stored if it can
 // still be, and if not, the key must not look free.
 func toolCommits(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	_, tx := begin(t, s, "stored")
 	insert(t, tx, e)
 	if err := tx.SQL().Commit(); err != nil {
@@ -224,7 +230,7 @@ func toolRollsBack(t *testing.T, s idempotency.TxStore, e Effects) {
 	if err := tx.SQL().Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Commit(ctx, []byte(`{}`)); !errors.Is(err, idempotency.ErrRolledBack) {
+	if err := tx.Commit(t.Context(), []byte(`{}`)); !errors.Is(err, idempotency.ErrRolledBack) {
 		t.Fatalf("Commit: %v, want ErrRolledBack", err)
 	}
 	effects(t, e, 0)
@@ -232,6 +238,7 @@ func toolRollsBack(t *testing.T, s idempotency.TxStore, e Effects) {
 }
 
 func oneTransaction(t *testing.T, s idempotency.TxStore, e Effects) {
+	ctx := t.Context()
 	var committed atomic.Int64
 	var wg sync.WaitGroup
 	for range 16 {
@@ -268,6 +275,7 @@ func oneTransaction(t *testing.T, s idempotency.TxStore, e Effects) {
 }
 
 func beginAfterAcquire(t *testing.T, s idempotency.TxStore, _ Effects) {
+	ctx := t.Context()
 	a, err := s.Acquire(ctx, "k", "fp", time.Hour, ttl)
 	if err != nil {
 		t.Fatal(err)

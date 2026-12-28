@@ -171,8 +171,7 @@ func TestKilledProcess(t *testing.T) {
 		t.Errorf("finished call: status %v, want replayed", st)
 	}
 	_, err = call(s, effects, "interrupted", func() {})
-	var we *jsonrpc.Error
-	if !errors.As(err, &we) || we.Code != idempotency.CodeOutcomeUnknown {
+	if we, ok := errors.AsType[*jsonrpc.Error](err); !ok || we.Code != idempotency.CodeOutcomeUnknown {
 		t.Errorf("interrupted call: %v, want outcome unknown", err)
 	}
 	if b, _ := os.ReadFile(effects); !bytes.Equal(b, []byte("finished\ninterrupted\n")) {

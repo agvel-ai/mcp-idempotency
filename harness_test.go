@@ -2,6 +2,8 @@ package idempotency
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -13,8 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// ledger is a fake payments backend: every executed charge is recorded, so a
-// test can count how many times each order was charged.
+// ledger is a fake payments backend that counts the charges per order.
 type ledger struct {
 	mu      sync.Mutex
 	charges map[string]int
@@ -154,7 +155,6 @@ func (h *harness) server(s setup) *mcp.Server {
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in balanceIn) (*mcp.CallToolResult, any, error) {
 		if req.Params.RequestState == "" {
-			// Ask the client to come back with this state.
 			return &mcp.CallToolResult{RequestState: "step-2"}, nil, nil
 		}
 		h.mrtrCalls.Add(1)
@@ -179,20 +179,13 @@ func (h *harness) server(s setup) *mcp.Server {
 
 func newHarness() *harness { return &harness{ledger: newLedger()} }
 
-// connect wires a client and server in memory and lists tools.
+// connect returns a client of a server set up as s says, with its tools listed
+// unless s.noList.
 func (h *harness) connect(t testing.TB, s setup) *mcp.ClientSession {
 	t.Helper()
 	if s.store == nil {
 		s.store = NewMemoryStore()
 	}
-	srv := h.server(s)
-	ct, st := mcp.NewInMemoryTransports()
-	ctx := t.Context()
-	ss, err := srv.Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "test"}, nil)
 	var mws []mcp.Middleware
 	if s.retry != nil {
 		mws = append(mws, Retry(*s.retry))
@@ -201,18 +194,59 @@ func (h *harness) connect(t testing.TB, s setup) *mcp.ClientSession {
 		mws = append(mws, s.faults.Middleware())
 	}
 	mws = append(mws, s.clientMW...)
+	cs := wire(t, h.server(s), mws...)
+	if !s.noList {
+		if _, err := cs.ListTools(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cs
+}
+
+// wire connects a client, which sends through mws, to srv in memory.
+func wire(t testing.TB, srv *mcp.Server, mws ...mcp.Middleware) *mcp.ClientSession {
+	t.Helper()
+	ct, st := mcp.NewInMemoryTransports()
+	ctx := t.Context()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "test"}, nil)
 	client.AddSendingMiddleware(mws...)
 	cs, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cs.Close(); ss.Close() })
-	if !s.noList {
-		if _, err := cs.ListTools(ctx, nil); err != nil {
-			t.Fatal(err)
+	return cs
+}
+
+// loseResponses is client middleware that lets tools/call attempts first to
+// last, counted from 1, reach the server and then throws their responses away.
+func loseResponses(first, last int64) mcp.Middleware {
+	var seen atomic.Int64
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if method == "tools/call" {
+				if n := seen.Add(1); n >= first && n <= last {
+					return nil, errors.New("connection reset by peer")
+				}
+			}
+			return res, err
 		}
 	}
-	return cs
+}
+
+// rawCall is a tools/call as server middleware receives it. Empty args means
+// none.
+func rawCall(tool, key, args string) *mcp.CallToolRequest {
+	p := &mcp.CallToolParamsRaw{Name: tool, Meta: mcp.Meta{MetaKey: key}}
+	if args != "" {
+		p.Arguments = json.RawMessage(args)
+	}
+	return &mcp.CallToolRequest{Params: p}
 }
 
 // fast returns retry options that do not sleep.

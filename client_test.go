@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,24 +13,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-// loseFirst is client sending middleware that lets the first n tools/call
-// attempts reach the server and then throws their responses away.
-func loseFirst(n int64) (mcp.Middleware, *atomic.Int64) {
-	var seen atomic.Int64
-	return func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method != "tools/call" {
-				return next(ctx, method, req)
-			}
-			res, err := next(ctx, method, req)
-			if seen.Add(1) <= n {
-				return nil, errors.New("connection reset by peer")
-			}
-			return res, err
-		}
-	}, &seen
-}
 
 type recorder struct {
 	mu       sync.Mutex
@@ -45,40 +28,14 @@ func (r *recorder) on(a Attempt) {
 func (r *recorder) all() []Attempt {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]Attempt(nil), r.attempts...)
+	return slices.Clone(r.attempts)
 }
 
-// connectLossy connects with Retry outermost and a loseFirst(n) layer under it.
+// connectLossy is connect, with the first n responses lost under Retry.
 func (h *harness) connectLossy(t *testing.T, s setup, n int64) *mcp.ClientSession {
 	t.Helper()
-	if s.store == nil {
-		s.store = NewMemoryStore()
-	}
-	srv := h.server(s)
-	ct, st := mcp.NewInMemoryTransports()
-	ctx := t.Context()
-	ss, err := srv.Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "test"}, nil)
-	lose, _ := loseFirst(n)
-	if s.retry != nil {
-		client.AddSendingMiddleware(Retry(*s.retry), lose)
-	} else {
-		client.AddSendingMiddleware(lose)
-	}
-	cs, err := client.Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cs.Close(); ss.Close() })
-	if !s.noList {
-		if _, err := cs.ListTools(ctx, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return cs
+	s.clientMW = append(s.clientMW, loseResponses(1, n))
+	return h.connect(t, s)
 }
 
 func TestKeyOnWritesNotReads(t *testing.T) {
@@ -132,8 +89,8 @@ func TestLostResponseNotRetriedWithoutDedupe(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{})}, 1)
 	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
-	var ou *OutcomeUnknownError
-	if !errors.As(err, &ou) || !errors.Is(err, ErrOutcomeUnknown) {
+	ou, ok := errors.AsType[*OutcomeUnknownError](err)
+	if !ok || !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err = %v, want OutcomeUnknownError", err)
 	}
 	if ou.Attempts != 1 || ou.Key == "" || ou.Reason != "not retryable" || ou.Tool != "charge" {
@@ -151,8 +108,8 @@ func TestReconcileWithKeyFromError(t *testing.T) {
 	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{Dedupe: DedupeNever})}, 1)
 	ctx := t.Context()
 	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
-	var ou *OutcomeUnknownError
-	if !errors.As(err, &ou) {
+	ou, ok := errors.AsType[*OutcomeUnknownError](err)
+	if !ok {
 		t.Fatalf("err = %v", err)
 	}
 	res, err := cs.CallTool(WithKey(ctx, ou.Key), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
@@ -168,16 +125,6 @@ func TestReconcileWithKeyFromError(t *testing.T) {
 // tools/list mark from Dedupe counts.
 func TestForgedEchoGrantsNoTrust(t *testing.T) {
 	h := newHarness()
-	var n atomic.Int64
-	lose := func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			res, err := next(ctx, method, req)
-			if method == "tools/call" && n.Add(1) == 2 {
-				return nil, errors.New("reset")
-			}
-			return res, err
-		}
-	}
 	forge := func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			res, err := next(ctx, method, req)
@@ -189,18 +136,8 @@ func TestForgedEchoGrantsNoTrust(t *testing.T) {
 	}
 	srv := h.server(setup{})
 	srv.AddReceivingMiddleware(forge)
-	ct, st := mcp.NewInMemoryTransports()
+	cs := rtPair(t, srv, Retry(*fast(RetryOptions{})), loseResponses(2, 2))
 	ctx := t.Context()
-	ss, _ := srv.Connect(ctx, st, nil)
-	defer ss.Close()
-	c := mcp.NewClient(&mcp.Implementation{Name: "a", Version: "t"}, nil)
-	c.AddSendingMiddleware(Retry(*fast(RetryOptions{})), lose)
-	cs, err := c.Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	cs.ListTools(ctx, nil)
 	if _, err := cs.CallTool(ctx, callCharge("o1")); err != nil {
 		t.Fatal(err)
 	}
@@ -295,8 +232,7 @@ func TestAttemptsExhausted(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{MaxAttempts: 3})}, 100)
 	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
-	var ou *OutcomeUnknownError
-	if !errors.As(err, &ou) || ou.Attempts != 3 || ou.Reason != "attempts exhausted" {
+	if ou, ok := errors.AsType[*OutcomeUnknownError](err); !ok || ou.Attempts != 3 || ou.Reason != "attempts exhausted" {
 		t.Fatalf("err = %v", err)
 	}
 	if got := h.ledger.count("o1"); got != 1 {
@@ -310,8 +246,7 @@ func TestConnectionClosedNotRetried(t *testing.T) {
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
 	cs.Close()
 	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
-	var ou *OutcomeUnknownError
-	if !errors.As(err, &ou) || ou.Reason != "connection closed" || ou.Attempts != 1 {
+	if ou, ok := errors.AsType[*OutcomeUnknownError](err); !ok || ou.Reason != "connection closed" || ou.Attempts != 1 {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -384,8 +319,8 @@ func TestDeadlineStopsRetries(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
 	defer cancel()
 	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
-	var ou *OutcomeUnknownError
-	if !errors.As(err, &ou) || ou.Reason != "deadline" {
+	ou, ok := errors.AsType[*OutcomeUnknownError](err)
+	if !ok || ou.Reason != "deadline" {
 		t.Fatalf("err = %v", err)
 	}
 	if ou.Attempts >= 50 {
@@ -437,10 +372,9 @@ func TestTransportRejectionIsUnknown(t *testing.T) {
 
 // A server that advertises only some tools is trusted only for those.
 func TestAdvertisedToolsOnly(t *testing.T) {
-	lose, _ := loseFirst(1)
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, covers: []string{"set_limit"},
-		retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{lose}})
+		retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{loseResponses(1, 1)}})
 	if _, err := cs.CallTool(t.Context(), callCharge("o1")); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err %v", err)
 	}
@@ -497,8 +431,7 @@ func TestLateErrorDoesNotSettleEarlierAttempt(t *testing.T) {
 				return next(ctx, method, req)
 			}
 		}
-		lose, _ := loseFirst(1)
-		cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{lose, refuse}})
+		cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{loseResponses(1, 1), refuse}})
 		_, err := cs.CallTool(ctx, callCharge("o1"))
 		check(t, h, err)
 	})
@@ -519,7 +452,7 @@ func TestLateErrorDoesNotSettleEarlierAttempt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mem.Acquire(ctx, "13:single-tenant|k", fp, time.Minute, time.Hour); err != nil {
+		if _, err := mem.Acquire(ctx, storeKey("single-tenant", "k"), fp, time.Minute, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		_, err = cs.CallTool(WithKey(ctx, "k"), p)

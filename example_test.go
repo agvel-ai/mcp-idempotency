@@ -49,14 +49,20 @@ func Example() {
 	}))
 
 	ct, st := mcp.NewInMemoryTransports()
-	ss, _ := srv.Connect(ctx, st, nil)
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
 	defer ss.Close()
 	cs, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer cs.Close()
-	cs.ListTools(ctx, nil) // lets Retry learn which tools are writes and which are deduplicated
+	// Retry learns from this which tools are writes and which are deduplicated.
+	if _, err := cs.ListTools(ctx, nil); err != nil {
+		log.Fatal(err)
+	}
 
 	// The agent supplies the key, so a restarted run reuses it.
 	call := idempotency.WithKey(ctx, "refund-ch_123")

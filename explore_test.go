@@ -2,7 +2,6 @@ package idempotency
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,7 +26,7 @@ const (
 	exploreKey   = "k"
 )
 
-// run is one order of steps.
+// exploration is one order of steps.
 type exploration struct {
 	effect   Effect
 	check    bool
@@ -232,8 +231,7 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 			return Verdict{Finding: DidNotHappen}, nil
 		}
 	}
-	res, err := Dedupe(steppedStore{x, name}, opts)(tool)(ctx, "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
-		Name: "charge", Arguments: json.RawMessage(`{}`), Meta: mcp.Meta{MetaKey: exploreKey}}})
+	res, err := Dedupe(steppedStore{x, name}, opts)(tool)(ctx, "tools/call", rawCall("charge", exploreKey, `{}`))
 
 	x.mu.Lock()
 	defer x.mu.Unlock()

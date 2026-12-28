@@ -1,11 +1,11 @@
 package sqlitestore
 
 // SetSync replaces what syncs the log at path. Call it before using s.
-func (s *Store) SetSync(sync func(path string) error) { s.log.syncFile = sync }
+func (s *Store) SetSync(syncLog func(path string) error) { s.log.syncFile = syncLog }
 
 // SyncLog returns what syncs a log, and sets synced to what reads the file that
 // it last synced.
-func SyncLog(synced *func() string) (sync func(path string) error) {
+func SyncLog(synced *func() string) (syncLog func(path string) error) {
 	l := new(logFile)
 	*synced = func() string {
 		b := make([]byte, 100)

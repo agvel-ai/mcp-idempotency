@@ -287,16 +287,16 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 func TestSyncFollowsTheLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "log")
 	var synced func() string
-	sync := sqlitestore.SyncLog(&synced)
+	syncLog := sqlitestore.SyncLog(&synced)
 	for _, want := range []string{"first", "second"} {
-		if err := errors.Join(os.RemoveAll(path), sync(path)); err != nil {
+		if err := errors.Join(os.RemoveAll(path), syncLog(path)); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		for range 2 {
-			if err := sync(path); err != nil {
+			if err := syncLog(path); err != nil {
 				t.Fatal(err)
 			}
 			if got := synced(); got != want {

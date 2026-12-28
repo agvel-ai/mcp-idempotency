@@ -10,7 +10,6 @@
 package storetest
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -56,11 +55,9 @@ func Run(t *testing.T, newStore func(t *testing.T) idempotency.Store) {
 	}
 }
 
-var ctx = context.Background()
-
 func mustAcquire(t *testing.T, s idempotency.Store, key, fp string) idempotency.Record {
 	t.Helper()
-	r, err := s.Acquire(ctx, key, fp, lease, time.Hour)
+	r, err := s.Acquire(t.Context(), key, fp, lease, time.Hour)
 	if err != nil {
 		t.Fatalf("Acquire(%q): %v", key, err)
 	}
@@ -75,7 +72,7 @@ func mustAcquire(t *testing.T, s idempotency.Store, key, fp string) idempotency.
 
 func expect(t *testing.T, s idempotency.Store, key, fp string, want idempotency.State) idempotency.Record {
 	t.Helper()
-	r, err := s.Acquire(ctx, key, fp, lease, time.Hour)
+	r, err := s.Acquire(t.Context(), key, fp, lease, time.Hour)
 	if err != nil {
 		t.Fatalf("Acquire(%q): %v", key, err)
 	}
@@ -105,6 +102,7 @@ func duplicateWhileHeld(t *testing.T, s idempotency.Store) {
 }
 
 func completeThenReplay(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	r := mustAcquire(t, s, "k", "fp")
 	if err := s.Complete(ctx, "k", r.Token, []byte(`{"ok":1}`), ttl); err != nil {
 		t.Fatal(err)
@@ -120,7 +118,7 @@ func completeThenReplay(t *testing.T, s idempotency.Store) {
 
 func releaseFreesKey(t *testing.T, s idempotency.Store) {
 	r := mustAcquire(t, s, "k", "fp")
-	if err := s.Release(ctx, "k", r.Token); err != nil {
+	if err := s.Release(t.Context(), "k", r.Token); err != nil {
 		t.Fatal(err)
 	}
 	if n := mustAcquire(t, s, "k", "fp"); n.TakenOver {
@@ -129,6 +127,7 @@ func releaseFreesKey(t *testing.T, s idempotency.Store) {
 }
 
 func takeoverAfterLapse(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	old := mustAcquire(t, s, "k", "fp")
 	time.Sleep(2 * lease)
 	n := mustAcquire(t, s, "k", "fp")
@@ -159,6 +158,7 @@ func noTakeoverForOtherCall(t *testing.T, s idempotency.Store) {
 }
 
 func holderKeepsKeyPastLease(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	r := mustAcquire(t, s, "k", "fp")
 	time.Sleep(2 * lease)
 	// Nobody took it over, so the holder may still renew and finish.
@@ -172,6 +172,7 @@ func holderKeepsKeyPastLease(t *testing.T, s idempotency.Store) {
 }
 
 func wrongTokenRefused(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	mustAcquire(t, s, "k", "fp")
 	for name, err := range map[string]error{
 		"Extend":   s.Extend(ctx, "k", "forged", lease),
@@ -203,7 +204,7 @@ func oneWinner(t *testing.T, s idempotency.Store) {
 	won := 0
 	for range n {
 		wg.Go(func() {
-			r, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
+			r, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour)
 			if err != nil {
 				t.Error(err)
 				return
@@ -223,7 +224,7 @@ func oneWinner(t *testing.T, s idempotency.Store) {
 
 func resultExpires(t *testing.T, s idempotency.Store) {
 	r := mustAcquire(t, s, "k", "fp")
-	if err := s.Complete(ctx, "k", r.Token, []byte(`{}`), lease); err != nil {
+	if err := s.Complete(t.Context(), "k", r.Token, []byte(`{}`), lease); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(2 * lease)
@@ -235,7 +236,7 @@ func resultExpires(t *testing.T, s idempotency.Store) {
 func storedResultIsACopy(t *testing.T, s idempotency.Store) {
 	r := mustAcquire(t, s, "k", "fp")
 	buf := []byte(`{"a":1}`)
-	if err := s.Complete(ctx, "k", r.Token, buf, ttl); err != nil {
+	if err := s.Complete(t.Context(), "k", r.Token, buf, ttl); err != nil {
 		t.Fatal(err)
 	}
 	buf[2] = 'X'
@@ -252,7 +253,7 @@ func keysAreBytes(t *testing.T, s idempotency.Store) {
 
 func state(t *testing.T, s idempotency.Store, key string, want idempotency.State) idempotency.Record {
 	t.Helper()
-	r, err := s.Lookup(ctx, key)
+	r, err := s.Lookup(t.Context(), key)
 	if err != nil {
 		t.Fatalf("Lookup(%q): %v", key, err)
 	}
@@ -263,6 +264,7 @@ func state(t *testing.T, s idempotency.Store, key string, want idempotency.State
 }
 
 func lapsedForgotten(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	r, err := s.Acquire(ctx, "k", "fp", lease, lease)
 	if err != nil {
 		t.Fatal(err)
@@ -283,6 +285,7 @@ func lapsedForgotten(t *testing.T, s idempotency.Store) {
 }
 
 func endedLease(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	old, err := s.Acquire(ctx, "k", "fp", time.Hour, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -306,7 +309,7 @@ func lookup(t *testing.T, s idempotency.Store) {
 	time.Sleep(2 * lease)
 	state(t, s, "k", idempotency.Lapsed)
 	// Looking took nothing: the holder can still finish.
-	if err := s.Complete(ctx, "k", r.Token, []byte(`{"ok":1}`), ttl); err != nil {
+	if err := s.Complete(t.Context(), "k", r.Token, []byte(`{"ok":1}`), ttl); err != nil {
 		t.Fatal(err)
 	}
 	if l := state(t, s, "k", idempotency.Done); string(l.Result) != `{"ok":1}` || l.Fingerprint != "fp" {
@@ -315,6 +318,7 @@ func lookup(t *testing.T, s idempotency.Store) {
 }
 
 func resolve(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	refused := func(why string, old idempotency.Record) {
 		t.Helper()
 		if err := s.Resolve(ctx, "k", old, []byte("new")); !errors.Is(err, idempotency.ErrNotHolder) {
@@ -394,6 +398,7 @@ func resolve(t *testing.T, s idempotency.Store) {
 }
 
 func oneResolve(t *testing.T, s idempotency.Store) {
+	ctx := t.Context()
 	r := mustAcquire(t, s, "k", "fp")
 	if err := s.Complete(ctx, "k", r.Token, []byte("unknown"), ttl); err != nil {
 		t.Fatal(err)

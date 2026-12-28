@@ -464,7 +464,7 @@ func TestCallerGoneBeforeTool(t *testing.T) {
 		runs++
 		return textResult("ok"), nil
 	})
-	_, err := h(ctx, "tools/call", &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "charge", Meta: mcp.Meta{MetaKey: "k"}}})
+	_, err := h(ctx, "tools/call", rawCall("charge", "k", ""))
 	wantCode(t, err, CodeNotStarted)
 	if runs != 0 || s.Len() != 0 {
 		t.Fatalf("%d runs, %d keys", runs, s.Len())

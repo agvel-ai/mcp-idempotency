@@ -2,6 +2,7 @@ package idempotency
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -115,7 +116,7 @@ func (tx *fakeTx) Commit(ctx context.Context, result []byte) error {
 	}
 	tx.end()
 	if !applied {
-		return cmpErr(answer, ErrRolledBack)
+		return cmp.Or(answer, ErrRolledBack)
 	}
 	tx.apply()
 	r, err := tx.s.MemoryStore.Acquire(ctx, tx.key, tx.fp, time.Hour, tx.keep)
@@ -123,13 +124,6 @@ func (tx *fakeTx) Commit(ctx context.Context, result []byte) error {
 		err = tx.s.MemoryStore.Complete(ctx, tx.key, r.Token, bytes.Clone(result), tx.keep)
 	}
 	return errors.Join(err, answer)
-}
-
-func cmpErr(err, otherwise error) error {
-	if err != nil {
-		return err
-	}
-	return otherwise
 }
 
 func (tx *fakeTx) apply() {

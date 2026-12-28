@@ -5,10 +5,12 @@ package filestore
 import "os"
 
 // OpenWith is Open with something else to sync files and directories.
-func OpenWith(dir string, sync func(*os.File) error) (*Store, error) { return open(dir, sync) }
+func OpenWith(dir string, syncFile func(*os.File) error) (*Store, error) {
+	return open(dir, syncFile)
+}
 
 // SetSync replaces what syncs a file. Call it before using s.
-func (s *Store) SetSync(sync func(*os.File) error) { s.syncFile = sync }
+func (s *Store) SetSync(syncFile func(*os.File) error) { s.syncFile = syncFile }
 
 // Len returns the number of keys in memory.
 func (s *Store) Len() int {

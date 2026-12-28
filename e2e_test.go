@@ -41,8 +41,8 @@ func runOrders(t *testing.T, h *harness, s setup, n, workers int) (failed, unkno
 
 var lossy = faults.Rates{Drop: 0.1, LoseResponse: 0.25}
 
-// The headline property: under heavy request and response loss, every
-// order is charged exactly once and every call succeeds.
+// Under heavy request and response loss, every order is charged exactly once and
+// every call succeeds.
 func TestExactlyOnceUnderFaults(t *testing.T) {
 	const n = 400
 	h := newHarness()
