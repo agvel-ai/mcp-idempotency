@@ -2,6 +2,7 @@ package idempotency
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -55,7 +56,7 @@ func (h *harness) connectLossy(t *testing.T, s setup, n int64) *mcp.ClientSessio
 	}
 	srv := h.server(s)
 	ct, st := mcp.NewInMemoryTransports()
-	ctx := context.Background()
+	ctx := t.Context()
 	ss, err := srv.Connect(ctx, st, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +85,7 @@ func TestKeyOnWritesNotReads(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
-	ctx := context.Background()
+	ctx := t.Context()
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +112,7 @@ func TestLostResponseReplayedWhenServerDedupes(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
 	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})}, 1)
-	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +131,7 @@ func TestLostResponseReplayedWhenServerDedupes(t *testing.T) {
 func TestLostResponseNotRetriedWithoutDedupe(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{})}, 1)
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
 	if !errors.As(err, &ou) || !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err = %v, want OutcomeUnknownError", err)
@@ -148,7 +149,7 @@ func TestLostResponseNotRetriedWithoutDedupe(t *testing.T) {
 func TestReconcileWithKeyFromError(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{Dedupe: DedupeNever})}, 1)
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
 	if !errors.As(err, &ou) {
@@ -163,8 +164,7 @@ func TestReconcileWithKeyFromError(t *testing.T) {
 	}
 }
 
-// A result that claims to be deduplicated grants no trust (red-team finding
-// 4: v0 learned trust from echoed _meta, which any tool can forge). Only the
+// A result that claims to be deduplicated grants no trust. Only the
 // tools/list mark from Dedupe counts.
 func TestForgedEchoGrantsNoTrust(t *testing.T) {
 	h := newHarness()
@@ -190,7 +190,7 @@ func TestForgedEchoGrantsNoTrust(t *testing.T) {
 	srv := h.server(setup{})
 	srv.AddReceivingMiddleware(forge)
 	ct, st := mcp.NewInMemoryTransports()
-	ctx := context.Background()
+	ctx := t.Context()
 	ss, _ := srv.Connect(ctx, st, nil)
 	defer ss.Close()
 	c := mcp.NewClient(&mcp.Implementation{Name: "a", Version: "t"}, nil)
@@ -215,7 +215,7 @@ func TestForgedEchoGrantsNoTrust(t *testing.T) {
 func TestReadOnlyRetriedWithoutDedupe(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{})}, 1)
-	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_balance", Arguments: map[string]any{"account": "a"}}); err != nil {
+	if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_balance", Arguments: map[string]any{"account": "a"}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.reads.Load(); got != 2 {
@@ -226,7 +226,7 @@ func TestReadOnlyRetriedWithoutDedupe(t *testing.T) {
 func TestIdempotentHintRetriedWithoutDedupe(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{})}, 1)
-	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "set_limit", Arguments: map[string]any{"account": "a", "minor": 5}}); err != nil {
+	if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "set_limit", Arguments: map[string]any{"account": "a", "minor": 5}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.limits.Load(); got != 2 {
@@ -237,7 +237,7 @@ func TestIdempotentHintRetriedWithoutDedupe(t *testing.T) {
 func TestUnlistedToolIsTreatedAsWrite(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{}), noList: true}, 1)
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_balance", Arguments: map[string]any{"account": "a"}})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_balance", Arguments: map[string]any{"account": "a"}})
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err = %v, want outcome unknown", err)
 	}
@@ -248,7 +248,7 @@ func TestToolPolicyOverride(t *testing.T) {
 	// Declaring a non-idempotent write idempotent makes the client retry it
 	// blindly: this is the bug this package exists to prevent.
 	cs := h.connectLossy(t, setup{retry: fast(RetryOptions{Tools: map[string]ToolPolicy{"charge": {Idempotent: true}}})}, 1)
-	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")}); err != nil {
+	if _, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")}); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.ledger.count("o1"); got != 2 {
@@ -258,7 +258,7 @@ func TestToolPolicyOverride(t *testing.T) {
 	h2 := newHarness()
 	cs2 := h2.connectLossy(t, setup{dedupe: true,
 		retry: fast(RetryOptions{Tools: map[string]ToolPolicy{"charge": {NoRetry: true}}})}, 1)
-	_, err := cs2.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+	_, err := cs2.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("NoRetry: err = %v", err)
 	}
@@ -269,7 +269,7 @@ func TestRetryableResult(t *testing.T) {
 	h.retryableN.Store(2)
 	rec := &recorder{}
 	cs := h.connect(t, setup{retry: fast(RetryOptions{OnAttempt: rec.on})})
-	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "flaky", Arguments: map[string]any{"account": "a"}})
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "flaky", Arguments: map[string]any{"account": "a"}})
 	if err != nil || res.IsError {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
@@ -282,7 +282,7 @@ func TestFinalErrorNotRetried(t *testing.T) {
 	h := newHarness()
 	rec := &recorder{}
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "no_such_tool", Arguments: map[string]any{}})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "no_such_tool", Arguments: map[string]any{}})
 	if _, ok := errors.AsType[*jsonrpc.Error](err); !ok {
 		t.Fatalf("err = %v, want a JSON-RPC error", err)
 	}
@@ -294,7 +294,7 @@ func TestFinalErrorNotRetried(t *testing.T) {
 func TestAttemptsExhausted(t *testing.T) {
 	h := newHarness()
 	cs := h.connectLossy(t, setup{dedupe: true, retry: fast(RetryOptions{MaxAttempts: 3})}, 100)
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
 	if !errors.As(err, &ou) || ou.Attempts != 3 || ou.Reason != "attempts exhausted" {
 		t.Fatalf("err = %v", err)
@@ -309,7 +309,7 @@ func TestConnectionClosedNotRetried(t *testing.T) {
 	rec := &recorder{}
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{OnAttempt: rec.on})})
 	cs.Close()
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
 	if !errors.As(err, &ou) || ou.Reason != "connection closed" || ou.Attempts != 1 {
 		t.Fatalf("err = %v", err)
@@ -317,14 +317,14 @@ func TestConnectionClosedNotRetried(t *testing.T) {
 }
 
 // Step keys: a replayed plan reuses its keys, while two separate steps with
-// identical arguments stay separate (red-team finding 8: deriving keys from
-// arguments swallowed an intended second refund).
+// identical arguments stay separate. Deriving keys from
+// arguments would swallow an intended second refund.
 func TestStepKeys(t *testing.T) {
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{})})
 	call := func(step string) *mcp.CallToolResult {
 		t.Helper()
-		ctx := WithKey(context.Background(), StepKey("run-42", step))
+		ctx := WithKey(t.Context(), StepKey("run-42", step))
 		r, err := cs.CallTool(ctx, callCharge("o1"))
 		if err != nil {
 			t.Fatal(err)
@@ -347,7 +347,7 @@ func TestStepKeys(t *testing.T) {
 func TestCallerKeyWins(t *testing.T) {
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{})})
-	ctx := WithKey(context.Background(), "order-o1-charge")
+	ctx := WithKey(t.Context(), "order-o1-charge")
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if err != nil {
 		t.Fatal(err)
@@ -381,7 +381,7 @@ func TestDeadlineStopsRetries(t *testing.T) {
 	h := newHarness()
 	opts := RetryOptions{MaxAttempts: 50, BaseDelay: 20 * time.Millisecond, MaxDelay: 20 * time.Millisecond, Seed: 3}
 	cs := h.connectLossy(t, setup{dedupe: true, retry: &opts}, 1000)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
 	defer cancel()
 	_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	var ou *OutcomeUnknownError
@@ -399,7 +399,7 @@ func TestMaxElapsed(t *testing.T) {
 		MaxElapsed: 50 * time.Millisecond, Seed: 3}
 	cs := h.connectLossy(t, setup{dedupe: true, retry: &opts}, 1000)
 	start := time.Now()
-	_, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: chargeArgs("o1")})
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err = %v", err)
 	}
@@ -423,14 +423,14 @@ func TestTransportRejectionIsUnknown(t *testing.T) {
 	}
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{reject}})
-	res, err := cs.CallTool(context.Background(), callCharge("o1"))
+	res, err := cs.CallTool(t.Context(), callCharge("o1"))
 	if err != nil || res.Meta[MetaStatus] != StatusReplayed || h.ledger.count("o1") != 1 {
 		t.Fatalf("res %v err %v charges %d", res, err, h.ledger.count("o1"))
 	}
 	h2 := newHarness()
 	n.Store(0)
 	cs2 := h2.connect(t, setup{retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{reject}})
-	if _, err := cs2.CallTool(context.Background(), callCharge("o1")); !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := cs2.CallTool(t.Context(), callCharge("o1")); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("without dedupe: err %v", err)
 	}
 }
@@ -441,10 +441,97 @@ func TestAdvertisedToolsOnly(t *testing.T) {
 	h := newHarness()
 	cs := h.connect(t, setup{dedupe: true, covers: []string{"set_limit"},
 		retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{lose}})
-	if _, err := cs.CallTool(context.Background(), callCharge("o1")); !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := cs.CallTool(t.Context(), callCharge("o1")); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("err %v", err)
 	}
 	if h.ledger.count("o1") != 1 {
 		t.Fatal("charge was resent")
 	}
+}
+
+// downAfter answers n Acquires and then fails.
+type downAfter struct {
+	Store
+	n atomic.Int64
+}
+
+func (s *downAfter) Acquire(ctx context.Context, key, fp string, lease time.Duration) (Record, error) {
+	if s.n.Add(-1) < 0 {
+		return Record{}, errors.New("db down")
+	}
+	return s.Store.Acquire(ctx, key, fp, lease)
+}
+
+// The first attempt charges and its response is lost. An answer about the
+// retry must not be passed on as an answer about the call.
+func TestLateErrorDoesNotSettleEarlierAttempt(t *testing.T) {
+	ctx := t.Context()
+	check := func(t *testing.T, h *harness, err error) {
+		t.Helper()
+		ou, ok := errors.AsType[*OutcomeUnknownError](err)
+		if !ok || ou.Reason != "earlier attempt unresolved" || ou.Key == "" || ou.Err == nil {
+			t.Errorf("err = %v, want an earlier attempt unresolved", err)
+		}
+		if got := h.ledger.count("o1"); got != 1 {
+			t.Errorf("charged %d times, want 1", got)
+		}
+	}
+	t.Run("store down on the retry", func(t *testing.T) {
+		h := newHarness()
+		st := &downAfter{Store: NewMemoryStore()}
+		st.n.Store(1)
+		cs := h.connectLossy(t, setup{dedupe: true, store: st, retry: fast(RetryOptions{})}, 1)
+		_, err := cs.CallTool(ctx, callCharge("o1"))
+		check(t, h, err)
+	})
+	t.Run("retry refused", func(t *testing.T) {
+		h := newHarness()
+		refuse := func(next mcp.MethodHandler) mcp.MethodHandler {
+			n := 0
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "tools/call" {
+					if n++; n > 1 {
+						return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "refused"}
+					}
+				}
+				return next(ctx, method, req)
+			}
+		}
+		lose, _ := loseFirst(1)
+		cs := h.connect(t, setup{dedupe: true, retry: fast(RetryOptions{}), clientMW: []mcp.Middleware{lose, refuse}})
+		_, err := cs.CallTool(ctx, callCharge("o1"))
+		check(t, h, err)
+	})
+	t.Run("store down after in progress", func(t *testing.T) {
+		h := newHarness()
+		mem := NewMemoryStore()
+		st := &downAfter{Store: mem}
+		st.n.Store(1)
+		cs := h.connect(t, setup{dedupe: true, store: st, dopts: DedupeOptions{InFlightWait: time.Nanosecond}, retry: fast(RetryOptions{})})
+		// Another process with the same key is running the call.
+		h.ledger.charge("o1")
+		p := callCharge("o1")
+		raw, err := json.Marshal(p.Arguments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp, err := Fingerprint(p.Name, json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mem.Acquire(ctx, "13:single-tenant|k", fp, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		_, err = cs.CallTool(WithKey(ctx, "k"), p)
+		check(t, h, err)
+	})
+	t.Run("nothing lost", func(t *testing.T) {
+		h := newHarness()
+		st := &downAfter{Store: NewMemoryStore()}
+		cs := h.connect(t, setup{dedupe: true, store: st, retry: fast(RetryOptions{})})
+		_, err := cs.CallTool(ctx, callCharge("o1"))
+		if we, ok := errors.AsType[*jsonrpc.Error](err); !ok || we.Code != CodeNotStarted || h.ledger.count("o1") != 0 {
+			t.Errorf("err = %v, want not started", err)
+		}
+	})
 }

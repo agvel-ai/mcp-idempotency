@@ -47,8 +47,9 @@ type OutcomeUnknownError struct {
 	Attempts int
 	Elapsed  time.Duration
 	// Reason says why the client stopped: "not retryable", "attempts
-	// exhausted", "deadline", "connection closed" or "interrupted on the
-	// server".
+	// exhausted", "deadline", "connection closed", "interrupted on the
+	// server" or "earlier attempt unresolved": the last answer is an error
+	// that does not say what became of an attempt before it.
 	Reason string
 	Err    error // the last error
 }

@@ -236,14 +236,14 @@ func (r *retrier) serverDedupes(s mcp.Session, st *sessionState, tool string) bo
 	return st.deduped[tool]
 }
 
-func (r *retrier) keyFor(ctx context.Context, p *mcp.CallToolParams) (string, error) {
+func keyFor(ctx context.Context, p *mcp.CallToolParams) string {
 	if k, ok := p.Meta[MetaKey].(string); ok && k != "" {
-		return k, nil
+		return k
 	}
 	if k, ok := ctx.Value(keyCtx).(string); ok && k != "" {
-		return k, nil
+		return k
 	}
-	return randomKey(), nil
+	return randomKey()
 }
 
 // class is the client's reading of one attempt.
@@ -307,11 +307,7 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 
 	key := ""
 	if !tr.readOnly {
-		k, err := r.keyFor(ctx, p)
-		if err != nil {
-			return nil, err
-		}
-		key = k
+		key = keyFor(ctx, p)
 		cp := *p
 		cp.Meta = maps.Clone(p.Meta)
 		if cp.Meta == nil {
@@ -327,6 +323,7 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 	}
 
 	start := time.Now()
+	open := false // the call may have run, or be running, under this key
 	for n := 1; ; n++ {
 		actx, cancel := ctx, context.CancelFunc(func() {})
 		if r.opts.AttemptTimeout > 0 {
@@ -338,7 +335,8 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 		cls, hint := r.classify(res, err)
 		// Unknown outcome is safe to retry only if running the call twice
 		// cannot do the work twice.
-		safe := tr.idempotent || (key != "" && r.serverDedupes(sess, st, p.Name))
+		dedupes := key != "" && r.serverDedupes(sess, st, p.Name)
+		safe := tr.idempotent || dedupes
 		retry := false
 		reason := "not retryable"
 		switch cls {
@@ -376,21 +374,47 @@ func (r *retrier) call(ctx context.Context, method string, req mcp.Request, p *m
 			r.opts.OnAttempt(Attempt{Tool: p.Name, Key: key, N: n, Outcome: classNames[cls],
 				Err: err, Safe: safe, Retry: retry, Delay: delay})
 		}
-		if !retry {
-			return r.finish(p.Name, key, n, start, reason, cls, tr, res, err)
+		if retry && r.opts.sleep(ctx, delay) != nil {
+			retry, reason = false, "deadline"
 		}
-		if serr := r.opts.sleep(ctx, delay); serr != nil {
-			return r.finish(p.Name, key, n, start, "deadline", cls, tr, res, err)
+		if retry {
+			open = open || cls == clsUnknown || cls == clsInProgress
+			continue
 		}
+		unknown := cls == clsServerUnknown
+		if !tr.readOnly {
+			unknown = unknown || cls == clsUnknown || cls == clsInProgress
+			if !unknown && open && !settles(res, err, dedupes) {
+				unknown, reason = true, "earlier attempt unresolved"
+				if err == nil {
+					err = toolError(res)
+				}
+			}
+		}
+		if unknown {
+			return nil, &OutcomeUnknownError{Tool: p.Name, Key: key, Attempts: n,
+				Elapsed: time.Since(start), Reason: reason, Err: err}
+		}
+		return res, err
 	}
 }
 
-func (r *retrier) finish(tool, key string, n int, start time.Time, reason string, cls class, tr toolTraits, res mcp.Result, err error) (mcp.Result, error) {
-	if cls == clsServerUnknown || ((cls == clsUnknown || cls == clsInProgress) && !tr.readOnly) {
-		return nil, &OutcomeUnknownError{Tool: tool, Key: key, Attempts: n,
-			Elapsed: time.Since(start), Reason: reason, Err: err}
+// settles reports whether the last answer also settles an earlier attempt
+// that got none, or that found the key in progress. An error speaks for its own attempt: "not started" does not
+// say that the first attempt did not start either. Only what the store says
+// about the key covers both.
+func settles(res mcp.Result, err error, dedupes bool) bool {
+	if err != nil {
+		we, ok := errors.AsType[*jsonrpc.Error](err)
+		return ok && (we.Code == CodeResultNotKept || we.Code == CodeKeyConflict)
 	}
-	return res, err
+	ctr, ok := res.(*mcp.CallToolResult)
+	return dedupes || !ok || !ctr.IsError
+}
+
+func toolError(res mcp.Result) error {
+	ctr, _ := res.(*mcp.CallToolResult)
+	return errors.New("tool error: " + errString(nil, ctr))
 }
 
 func (r *retrier) backoff(n int) time.Duration {
@@ -398,11 +422,9 @@ func (r *retrier) backoff(n int) time.Duration {
 	for i := 1; i < n && ceil < r.opts.MaxDelay; i++ {
 		ceil *= 2
 	}
-	if ceil > r.opts.MaxDelay {
-		ceil = r.opts.MaxDelay
-	}
-	if ceil <= 0 {
-		return 0
+	ceil = min(ceil, r.opts.MaxDelay)
+	if ceil <= 0 { // doubled past the largest Duration
+		return r.opts.MaxDelay
 	}
 	r.rngMu.Lock()
 	defer r.rngMu.Unlock()
