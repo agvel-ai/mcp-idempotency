@@ -311,12 +311,13 @@ vanished before are treated by the new one.
 - All tables but those of the killed servers use the SDK's in-memory transport on one
   machine, so there is no real network latency. The slow-handler and rival tables
   depend on timing as well as on seeds.
-- The volumes are small (1,000 to 5,000 calls per row). They show which
+- The volumes are small (240 to 5,000 calls per row). They show which
   failures a policy allows, not how often they happen in production.
 - Times in `rivalbench` are scaled 1:100 so the run takes minutes. Disk writes
   are not scaled, so the SQLite row waits for its disk 100 times longer,
   relative to its timeouts, than a real server would. While another program kept
-  the machine busy, 84 of its 2,000 calls in scenario b ended as outcome unknown.
+  the machine busy, some of its 2,000 calls in scenario b ended as outcome unknown:
+  8 in [this run](results/rivalbench-busy.txt), and more in another.
 - Killing a server was tested. Cutting the power was not, and neither was failing over
   a PostgreSQL cluster.
 

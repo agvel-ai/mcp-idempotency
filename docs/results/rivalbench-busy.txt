@@ -1,0 +1,17 @@
+200 jobs x seeds 1..5, 8 callers (1 in d1/d2), up to 8 attempts, times scaled 1:100
+
+| scenario | strategy | calls | succeeded | wrong result | duplicate effects | silent false failure | outcome unknown | other failed | ok but no effect | sends/call |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| b: concurrent duplicate, same key | no retry | 2000 | 2000 | 0 | 1000 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | blind retry | 2000 | 2000 | 0 | 1000 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-resile (retry policy on writes) | 2000 | 2000 | 0 | 1000 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.01 |
+| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant, Repeatable) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | mcp-idempotency (SingleTenant on a shared server) | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.01 |
+| b: concurrent duplicate, same key | mcp-idempotency (Scope=tenant, SQLite file) | 2000 | 1992 | 0 | 0 | 0 | 8 | 0 | 0 | 1.26 |
+| b: concurrent duplicate, same key | ogdevhq/mcp-retry-safe | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.50 |
+| b: concurrent duplicate, same key | tripl3tr3s/mcp-tool-idempotency + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | tripl3tr3s defaults + keyed resend | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | krish-shahh/mcp-idempotent + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | oscarbol09/mcp-redoubt (replay) + blind client | 2000 | 1000 | 0 | 0 | 1000 | 0 | 0 | 0 | 1.00 |
+| b: concurrent duplicate, same key | finemcp cache + blind client | 2000 | 2000 | 0 | 0 | 0 | 0 | 0 | 0 | 1.00 |

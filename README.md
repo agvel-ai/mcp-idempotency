@@ -17,8 +17,8 @@
 
 An agent that calls `refund` and loses the response has two bad options: retry
 and maybe refund twice, or give up and report a failure for a refund that
-happened. mcp-idempotency removes the dilemma. Every write carries a key, the
-server runs each key at most once, and when nobody can know whether a call
+happened. mcp-idempotency removes the dilemma. Every write carries a key, a
+finished call is never run again, and when nobody can know whether a call
 acted, the caller is told exactly that, with the key to reconcile.
 
 **1,000 orders × 5 seeds, with dropped requests and lost responses:** blind
@@ -48,10 +48,14 @@ promised then depends on the tool, so you say what each tool is:
 
 For all of them:
 
-- **One run per key.** Duplicates that arrive meanwhile wait for the first and get
-  its result. Later ones get the stored result.
-- **No false answers.** "Executed" and "replayed" mean that the call ran to the
-  end. "Not started" and "released" mean that this call did nothing.
+- **One run at a time, and none after a stored result.** Duplicates that arrive
+  meanwhile wait for the first and get its result. Later ones get the stored
+  result. Only a `Repeatable` tool, or one whose `Check` found that nothing
+  happened, runs again after an interrupted call.
+- **No false answers.** "Executed" and "replayed" mean that the call took effect, or
+  that its result was settled by a `Check` or by hand. "Not started" means that this
+  call did nothing. "Released" means that its result was not kept and a retry runs
+  again: by default, only because the tool said that it did nothing.
 - **An old key is refused, not run again.** Keys made with `NewKey` say when they
   were made. Once the record may be gone (`TTL`, 24 hours by default), a retry is
   refused. A key you make up yourself carries no time and would run again:
@@ -245,7 +249,7 @@ the client has not seen in `tools/list` is treated as a non-idempotent write.
 | not settled yet (`-32061`) | n/a | wait, retry | wait, retry | wait, retry |
 | error result with `_meta.retryable: true` | retry | retry | retry | retry |
 | server says the call was interrupted (`-32063`) or the key is too old (`-32064`) | n/a | stop: outcome unknown | stop: outcome unknown | stop: outcome unknown |
-| connection closed | return it | return it | stop: outcome unknown | stop: outcome unknown |
+| connection closed | return it | stop: outcome unknown | stop: outcome unknown | stop: outcome unknown |
 | other JSON-RPC error | return it | return it | return it | return it |
 
 An error on a retry speaks for that attempt only. If an earlier attempt got no
@@ -276,19 +280,23 @@ merge such calls.
 | the same in a `Transactional` tool | rolled back; `-32060`, safe to retry |
 | the database did not confirm a commit | `-32061`; the retry finds out |
 | no record, and the key is older than `MaxKeyAge` (`TTL` by default) | `-32064`, not run |
-| handler returned an error with `_meta.retryable: true` | the result, with status `released`; a retry runs again |
-| call refused before it ran (unknown tool) | the error; the key is released |
+| handler returned an error with `_meta.retryable: true` | the result, with status `released`; a retry runs again (see below) |
+| call refused before it ran (unknown tool) | the error; the key is released (see below) |
 | store failed before running | `-32060` not started, safe to retry |
 | store failed after running | the result, with status `unrecorded` |
 | result too large, or not a tool result (a task handle) | returned once; a retry gets `-32065` |
+
+If a `Repeatable` tool is run again after an interrupted call and then says that it did
+nothing, or refuses, the first run may still have acted. The key stays taken and the
+answer is `-32061`. If the tool never says anything else, only `ResolveOutcome` or
+`TTL` ends that.
 
 Every store forgets a key `TTL` after its call ended, or after its holder
 vanished. `MemoryStore` also bounds itself with `MaxEntries`: past it, new keys get
 `ErrStoreFull`.
 
-Processes that share a `sqlitestore` file take turns to write. With two stores
-open on one file and 8 callers writing nonstop, the slowest call took 3 seconds.
-Only the call's context bounds the whole wait: callers in one process queue
+Processes that share a `sqlitestore` file take turns to write, so a busy file makes
+calls wait. Only the call's context bounds the whole wait: callers in one process queue
 first, and then each waits up to 5 seconds for the other process. A new call that
 gives up is answered as not started.
 
