@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -40,4 +44,6 @@ jobs:
           EXPLORE: full
       - run: go test -count=1 -run 'Kill|Contract' -v ./internal/killtest
       - run: go run ./internal/mutate
+        if: matrix.postgres == '18'
+      - run: go test -run '^$' -bench . -benchtime 2s ./postgresstore ./sqlitestore
         if: matrix.postgres == '18'

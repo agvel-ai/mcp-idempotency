@@ -216,10 +216,16 @@ func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, kee
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 		defer cancel()
 		held := false
-		sErr := s.settled(sctx, key, func(_ *sql.Tx, r row) error {
+		look := func(_ *sql.Tx, r row) error {
 			held = r.token == rec.Token
 			return nil
-		})
+		}
+		// What lost the answer may take a moment to pass.
+		sErr := s.settled(sctx, key, look)
+		for pause := 20 * time.Millisecond; sErr != nil && sctx.Err() == nil; pause *= 2 {
+			time.Sleep(pause)
+			sErr = s.settled(sctx, key, look)
+		}
 		switch {
 		case sErr != nil:
 			err = fmt.Errorf("%w; finding out if the key is held: %w", err, sErr)

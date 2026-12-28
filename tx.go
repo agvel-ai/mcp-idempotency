@@ -122,21 +122,25 @@ func (c *call) commit(ctx context.Context, tx Tx, data []byte, outcome string, t
 	}
 }
 
-// rollBack undoes the call and returns then, unless the tool ended the
-// transaction itself, against the rules, and left something behind.
+// rollBack undoes the call and returns then. But a tool may have ended the
+// transaction itself, against the rules, and not every driver says so.
 func (c *call) rollBack(ctx context.Context, tx Tx, outcome string, then error) error {
-	if errors.Is(tx.Rollback(), sql.ErrTxDone) {
-		sctx, cancel := c.storeCtx(ctx)
-		defer cancel()
-		// If the tool committed, the claim is there too. The next retry finds
-		// it and records that the outcome is unknown.
-		if rec, err := c.store.Lookup(sctx, c.storeKey); err != nil || rec.State != Free {
-			c.event("unknown")
-			return c.unknown("ended its transaction itself and then failed")
-		}
+	tx.Rollback()
+	sctx, cancel := c.storeCtx(ctx)
+	defer cancel()
+	switch rec, err := c.store.Lookup(sctx, c.storeKey); {
+	case err != nil:
+		return c.inProgress("the call failed, and it is not clear yet that it was rolled back; call again with the same key: " + err.Error())
+	case rec.State == Free:
+		c.event(outcome)
+		return then
+	case rec.State == Lapsed:
+		// The claim was committed, and with it what the tool wrote. The next
+		// retry finds it and records that the outcome is unknown.
+		c.event("unknown")
+		return c.unknown("ended its transaction itself and then failed")
 	}
-	c.event(outcome)
-	return then
+	return c.inProgress("the call was rolled back, and another one with this key has begun")
 }
 
 func rolledBack(why string) error {

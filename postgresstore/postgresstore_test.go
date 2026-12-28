@@ -179,6 +179,7 @@ func TestLostAnswerToCommit(t *testing.T) {
 			}
 		}
 		lossy.lose.Store(true)
+		lossy.outage.Store(3)
 		r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour)
 		if err != nil || r.State != idempotency.Acquired || r.TakenOver != takeover {
 			t.Fatalf("Acquire: %+v, %v", r, err)
@@ -207,10 +208,12 @@ func TestLostAnswerToCommit(t *testing.T) {
 	}
 }
 
-// lossyConnector makes connections that lose the answer to one commit.
+// lossyConnector makes connections that lose the answer to one commit, and then
+// cannot begin a few transactions.
 type lossyConnector struct {
 	driver.Connector
-	lose atomic.Bool
+	lose   atomic.Bool
+	outage atomic.Int64
 }
 
 func (c *lossyConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -218,17 +221,20 @@ func (c *lossyConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return lossyConn{conn.(*stdlib.Conn), &c.lose}, nil
+	return lossyConn{conn.(*stdlib.Conn), c}, nil
 }
 
 type lossyConn struct {
 	*stdlib.Conn
-	lose *atomic.Bool
+	c *lossyConnector
 }
 
 func (c lossyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if !c.c.lose.Load() && c.c.outage.Add(-1) >= 0 {
+		return nil, errors.New("the database is starting up")
+	}
 	tx, err := c.Conn.BeginTx(ctx, opts)
-	return lossyTx{tx, c.lose}, err
+	return lossyTx{tx, &c.c.lose}, err
 }
 
 type lossyTx struct {
@@ -248,14 +254,10 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 	db := openDB(t)
 	s, table := newStore(t, db)
 	ctx := t.Context()
-	for i := range 250 {
-		r, err := s.Acquire(ctx, fmt.Sprint("old", i), "fp", time.Minute, time.Hour)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Complete(ctx, fmt.Sprint("old", i), r.Token, []byte(`{}`), 0); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := db.Exec(`INSERT INTO ` + table + ` (key, fingerprint, token, until, forget_at)
+		SELECT convert_to('old' || n, 'UTF8'), 'fp', 'token', now() - interval '1 hour', now() - interval '1 hour'
+		FROM generate_series(1, 250) AS n`); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := s.Acquire(ctx, "a", "fp", time.Minute, time.Hour); err != nil {
 		t.Fatal(err)

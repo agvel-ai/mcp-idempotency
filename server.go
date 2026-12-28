@@ -43,7 +43,8 @@ const (
 	// Repeatable tools are safe to run again with the same key, because they
 	// pass [CallInfo.Key] or [CallInfo.Fence] to a backend that acts once
 	// for it. A call that vanished or failed partway is run again, with
-	// [CallInfo.TakenOver] set and a higher fence.
+	// [CallInfo.TakenOver] set and a higher fence. If such a run says that it
+	// did nothing, that settles nothing: the run before it may have acted.
 	Repeatable
 	// Transactional tools act only through [TxFromContext], in the store's
 	// own database. Their writes and the record of the call commit together,
@@ -116,8 +117,9 @@ type DedupeOptions struct {
 	// refused with [CodeKeyExpired] if its key says when it was made, and
 	// runs the call again if not. Default 24h.
 	//
-	// If you raise it for a store in use, set MaxKeyAge to the old TTL until
-	// the new one has passed: calls made before are forgotten by the old one.
+	// If you raise it for a store in use, set MaxKeyAge to the old TTL, and
+	// take that away once the new TTL has passed since the last server with
+	// the old one stopped. Calls that server took are forgotten by the old TTL.
 	TTL time.Duration
 	// MaxKeyAge is how old a key without a record may be, if it says when it
 	// was made. Default, and at most, TTL.
@@ -641,6 +643,12 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 	const lost = "lost its lease to another call while running"
 	ctr, _ := res.(*mcp.CallToolResult)
 	switch {
+	case rec.TakenOver && c.effect == Repeatable && (refused(err) || err == nil && ctr != nil && ctr.IsError && !c.opts.Cache(ctr)):
+		// This run did nothing, but the one before it may have acted.
+		if c.interrupted(ctx, rec) == errLost {
+			return nil, c.unsettled(lost)
+		}
+		return nil, c.unsettled("vanished once, and running it again did not settle it: " + errString(err, ctr))
 	case ctr != nil && err == nil && !asksForInput(ctr) && !c.opts.Cache(ctr):
 		// The tool says it did nothing and may be called again, whether
 		// or not the caller is still waiting.
@@ -669,7 +677,9 @@ func (c *call) run(ctx context.Context, rec Record, began time.Time) (mcp.Result
 		}
 		return res, nil
 	case err != nil || asksForInput(ctr):
-		// The call was refused before it ran, or asks for more input.
+		// The call was refused before it ran, or asks for more input. The
+		// next round of input is another call to the store, so the key has
+		// to be free for it, even if an earlier try at that round vanished.
 		switch c.release(ctx, rec) {
 		case errLost:
 			return nil, c.unsettled(lost)
@@ -713,12 +723,11 @@ func (c *call) ready(ctx context.Context, rec Record, renew bool, stopRenewing f
 		return nil
 	}
 	stopRenewing()
-	if errors.Is(err, ErrNotHolder) && c.runsOnce() {
-		// The call that took the key recorded that nobody knows what this
-		// one did. It did nothing.
-		c.putRight(ctx, rec, nil)
+	const why = "could not hold on to the key until the call ran: "
+	if !rec.TakenOver && c.release(ctx, rec) == nil {
+		return c.notStarted(why + err.Error())
 	}
-	return c.inProgress("lost the key before the call ran: " + err.Error())
+	return c.inProgress(why + err.Error())
 }
 
 // encode returns what to store for a result, and the event that reports it.

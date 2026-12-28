@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -340,8 +341,8 @@ func TestStallBeforeTool(t *testing.T) {
 					_, second = d.call("k")
 				}
 				_, err := d.call("k")
-				wantCode(t, err, CodeInProgress)
 				runsAgain := effect == Repeatable || check
+				wantCode(t, err, map[bool]int64{true: CodeInProgress, false: CodeNotStarted}[runsAgain])
 				if want := map[bool]int64{true: 1, false: 0}[runsAgain]; d.runs.Load() != want {
 					t.Fatalf("%d runs, want %d (second call: %v)", d.runs.Load(), want, second)
 				}
@@ -413,6 +414,44 @@ func TestPartialFailure(t *testing.T) {
 	if d.runs.Load() != 2 {
 		t.Fatalf("%d runs", d.runs.Load())
 	}
+
+	// If the second run says that it did nothing, the first may still have acted,
+	// so the key stays taken.
+	for i, second := range []func() (mcp.Result, error){
+		func() (mcp.Result, error) {
+			return &mcp.CallToolResult{IsError: true, Meta: mcp.Meta{"retryable": true}}, nil
+		},
+		func() (mcp.Result, error) { return nil, invalidParams("no") },
+	} {
+		key := fmt.Sprint("busy", i)
+		d.tool = func(context.Context) (mcp.Result, error) { return nil, errors.New("provider timed out") }
+		d.call(key)
+		d.tool = func(context.Context) (mcp.Result, error) { return second() }
+		_, err = d.call(key)
+		wantCode(t, err, CodeInProgress)
+		_, err = d.call(key, `{"other":1}`)
+		wantCode(t, err, CodeKeyConflict)
+	}
+}
+
+// If the store fails right before the tool runs, the key is given back.
+func TestStoreFailsBeforeTool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &stallsAfterAcquire{MemoryStore: NewMemoryStore(), stall: func() { time.Sleep(20 * time.Second) }}
+		d := &direct{t: t, store: extendFails{s}}
+		d.tool = func(context.Context) (mcp.Result, error) { return textResult("ok"), nil }
+		_, err := d.call("k")
+		wantCode(t, err, CodeNotStarted)
+		if d.runs.Load() != 0 || s.Len() != 0 {
+			t.Fatalf("%d runs, %d keys", d.runs.Load(), s.Len())
+		}
+	})
+}
+
+type extendFails struct{ *stallsAfterAcquire }
+
+func (extendFails) Extend(context.Context, string, string, time.Duration) error {
+	return errors.New("store is down")
 }
 
 // A caller that is gone before the tool runs leaves nothing behind.

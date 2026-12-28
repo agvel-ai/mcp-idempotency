@@ -83,9 +83,7 @@ func commitKeepsBoth(t *testing.T, s idempotency.TxStore, e Effects) {
 	if err := tx.Commit(ctx, []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
-		t.Fatalf("Rollback after Commit: %v, want sql.ErrTxDone", err)
-	}
+	tx.Rollback() // does nothing
 	effects(t, e, 1)
 	r, tx, err := s.Begin(ctx, "k", "fp", time.Minute, ttl)
 	if err != nil || r.State != idempotency.Done || string(r.Result) != `{}` || tx != nil {
@@ -200,20 +198,24 @@ func toolCommits(t *testing.T, s idempotency.TxStore, e Effects) {
 	}
 	expect(t, s, "stored", "fp", idempotency.Done)
 
-	_, tx = begin(t, s, "crashed")
-	insert(t, tx, e)
-	if err := tx.SQL().Commit(); err != nil {
-		t.Fatal(err)
+	for key, commit := range map[string]func(*sql.Tx) error{
+		"crashed":        (*sql.Tx).Commit,
+		"crashed in SQL": func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, "COMMIT"); return err },
+	} {
+		_, tx = begin(t, s, key)
+		insert(t, tx, e)
+		if err := commit(tx.SQL()); err != nil {
+			t.Fatal(err)
+		}
+		tx.Rollback()
+		state(t, s, key, idempotency.Lapsed)
+		r, tx, err := s.Begin(ctx, key, "fp", time.Minute, ttl)
+		if err != nil || !r.TakenOver {
+			t.Fatalf("Begin after a crash: %+v, %v", r, err)
+		}
+		tx.Rollback()
 	}
-	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
-		t.Fatalf("Rollback after the tool committed: %v, want sql.ErrTxDone", err)
-	}
-	r, tx, err := s.Begin(ctx, "crashed", "fp", time.Minute, ttl)
-	if err != nil || !r.TakenOver {
-		t.Fatalf("Begin after a crash: %+v, %v", r, err)
-	}
-	tx.Rollback()
-	effects(t, e, 2)
+	effects(t, e, 3)
 }
 
 func toolRollsBack(t *testing.T, s idempotency.TxStore, e Effects) {

@@ -251,6 +251,8 @@ func (x *exploration) attempt(ctx context.Context, name string) {
 	}
 	if t := x.told[name]; (t == StatusExecuted || t == StatusReplayed) && x.total() == 0 {
 		x.told[name] = "before anything happened that it was " + t
+	} else if t == StatusReleased && x.total() != 0 {
+		x.told[name] = "that the call did nothing, but it had acted"
 	}
 }
 

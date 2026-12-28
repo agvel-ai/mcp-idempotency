@@ -148,9 +148,8 @@ type Tx interface {
 	// returns ErrRolledBack if nothing was committed for certain, and
 	// another error if that could not be found out.
 	Commit(ctx context.Context, result []byte) error
-	// Rollback undoes the tool's writes and the claim. It returns
-	// [sql.ErrTxDone] if the transaction is over already: after Commit, or
-	// because the tool ended it itself.
+	// Rollback undoes the tool's writes and the claim, unless the transaction
+	// is over already.
 	Rollback() error
 }
 
