@@ -268,12 +268,13 @@ func lapsedForgotten(t *testing.T, s idempotency.Store) {
 	}
 	// Extending the lease must also move the time to forget the key.
 	time.Sleep(lease / 2)
-	if err := s.Extend(ctx, "k", r.Token, 4*lease); err != nil {
+	const longer = 20 * lease // far more than a slow machine loses between the lines
+	if err := s.Extend(ctx, "k", r.Token, longer); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(3 * lease)
 	state(t, s, "k", idempotency.InFlight)
-	time.Sleep(4 * lease)
+	time.Sleep(longer)
 	state(t, s, "k", idempotency.Free)
 	if n := mustAcquire(t, s, "k", "other"); n.TakenOver {
 		t.Fatal("a forgotten key reported a takeover")
