@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -50,7 +52,7 @@ func TestSharedFile(t *testing.T) {
 		for c := range callers {
 			wg.Go(func() {
 				key := fmt.Sprint("k", k)
-				r, err := stores[c%2].Acquire(context.Background(), key, "fp", time.Minute)
+				r, err := stores[c%2].Acquire(t.Context(), key, "fp", time.Minute)
 				if err != nil {
 					t.Error(err)
 					return
@@ -79,7 +81,7 @@ func TestSharedFile(t *testing.T) {
 // of it would be told another call took the key.
 func TestFailedCompleteStoresNothing(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "keys.db"))
-	bg := context.Background()
+	bg := t.Context()
 	var wg sync.WaitGroup
 	for w := range 8 {
 		wg.Go(func() {
@@ -180,7 +182,7 @@ func TestKilledProcess(t *testing.T) {
 
 func BenchmarkStore(b *testing.B) {
 	s := open(b, filepath.Join(b.TempDir(), "keys.db"))
-	ctx := context.Background()
+	ctx := b.Context()
 	i := 0
 	for b.Loop() {
 		i++
@@ -192,5 +194,123 @@ func BenchmarkStore(b *testing.B) {
 		if err := s.Complete(ctx, key, r.Token, []byte(`{}`), time.Hour); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Several servers starting at once on a new file must all open it.
+func TestConcurrentFirstOpen(t *testing.T) {
+	const env = "SQLITESTORE_TEST_OPEN"
+	if path := os.Getenv(env); path != "" {
+		open(t, path)
+		return
+	}
+	for round := range 8 {
+		path := filepath.Join(t.TempDir(), fmt.Sprint(round, ".db"))
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestConcurrentFirstOpen$")
+				cmd.Env = append(os.Environ(), env+"="+path)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Errorf("%v: %s", err, out)
+				}
+			})
+		}
+		wg.Wait()
+	}
+}
+
+// hold takes the file's write lock, as another process would, for d.
+func hold(t *testing.T, path string, d time.Duration) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(d, func() { conn.ExecContext(context.Background(), "ROLLBACK"); conn.Close() })
+}
+
+func TestWaitForLockEndsWithContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.db")
+	s := open(t, path)
+	r, err := s.Acquire(t.Context(), "held", "fp", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold(t, path, 2*time.Second)
+	for name, op := range map[string]func(context.Context) error{
+		"Acquire":  func(ctx context.Context) error { _, err := s.Acquire(ctx, "new", "fp", time.Minute); return err },
+		"Extend":   func(ctx context.Context) error { return s.Extend(ctx, "held", r.Token, time.Minute) },
+		"Complete": func(ctx context.Context) error { return s.Complete(ctx, "held", r.Token, nil, time.Minute) },
+		"Release":  func(ctx context.Context) error { return s.Release(ctx, "held", r.Token) },
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		start := time.Now()
+		if err := op(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v, want deadline exceeded", name, err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("%s returned after %v", name, d)
+		}
+		cancel()
+	}
+	// Whoever only waits for the holder needs no lock.
+	if got, err := s.Acquire(t.Context(), "held", "fp", time.Minute); err != nil || got.State != idempotency.InFlight {
+		t.Errorf("duplicate: %+v, %v", got, err)
+	}
+}
+
+// A lease or a TTL starts when it is written, not when the wait to write
+// began.
+func TestTimesStartUnderLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.db")
+	s := open(t, path)
+	r, err := s.Acquire(t.Context(), "k", "fp", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold(t, path, 600*time.Millisecond)
+	if err := s.Extend(t.Context(), "k", r.Token, 400*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Acquire(t.Context(), "k", "fp", time.Minute); err != nil || got.State != idempotency.InFlight {
+		t.Errorf("after Extend: %+v, %v", got, err)
+	}
+	hold(t, path, 600*time.Millisecond)
+	if err := s.Complete(t.Context(), "k", r.Token, []byte(`{}`), 400*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Acquire(t.Context(), "k", "fp", time.Minute); err != nil || got.State != idempotency.Done {
+		t.Errorf("after Complete: %+v, %v", got, err)
+	}
+}
+
+func TestFilesArePrivate(t *testing.T) {
+	dir := t.TempDir()
+	open(t, filepath.Join(dir, "keys.db"))
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) == 0 {
+		t.Fatal(files, err)
+	}
+	for _, f := range files {
+		if fi, err := f.Info(); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
+			t.Errorf("%s: %v, %v", f.Name(), fi.Mode(), err)
+		}
+	}
+	link := filepath.Join(dir, "link.db")
+	if err := os.Symlink(filepath.Join(dir, "missing.db"), link); err != nil {
+		t.Skip(err)
+	}
+	if s, err := sqlitestore.Open(link); err == nil {
+		s.Close()
+		t.Error("opened a link to nothing")
 	}
 }
