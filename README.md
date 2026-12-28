@@ -309,11 +309,13 @@ file take turns, each waiting up to 5 seconds for the other. A call waits for it
 until its context ends, and is then answered as not started.
 
 `filestore` keeps an append-only log in a directory. Calls that wait for the disk
-at the same moment share one write and one sync, and a file of the log is deleted once every
-key in it has expired. Keys take about 190 bytes of memory each; results stay on disk.
-The process has the directory to itself, so a new version of a server cannot start
-until the old one has stopped. If the disk fails, or the log is damaged in a way that
-a crash cannot explain, the store refuses to work instead of forgetting keys.
+at the same moment share one write and one sync. The oldest file of the log is deleted
+once every key in it has expired, so one key that is kept for long keeps all later files.
+Keys take about 190 bytes of memory each; results stay on disk. The process has the
+directory to itself, so a new version of a server cannot start until the old one has
+stopped. If the disk fails, or the log is damaged before its last entry, the store
+refuses to work instead of forgetting keys. Damage to the last entry looks like a write
+that a crash cut short, and only that entry is dropped.
 
 ## Wire contract
 

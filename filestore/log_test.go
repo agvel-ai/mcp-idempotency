@@ -27,34 +27,61 @@ import (
 type fact struct {
 	state  idempotency.State
 	result string
+	fence  uint64 // or 0 if the caller does not know it
 }
 
-// facts are those that no later call has begun to change.
+var free = fact{state: idempotency.Free}
+
+func (a fact) is(b fact) bool {
+	return a.state == b.state && a.result == b.result && (a.fence == 0 || a.fence == b.fence)
+}
+
+// facts are what callers were told, and what a call that runs may make of it.
 type facts struct {
-	mu    sync.Mutex
-	told  map[string]fact
-	keys  map[string]bool // all that were ever used
-	fence uint64          // the highest that anyone was told of
+	mu          sync.Mutex
+	told, maybe map[string]fact
+	fence       uint64 // the highest that anyone was told of
 }
 
-func newFacts() *facts { return &facts{told: map[string]fact{}, keys: map[string]bool{}} }
+func newFacts() *facts { return &facts{told: map[string]fact{}, maybe: map[string]fact{}} }
 
 func (f *facts) tell(key string, v fact) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.told[key], f.keys[key] = v, true
+	f.told[key] = v
+	f.fence = max(f.fence, v.fence)
+	delete(f.maybe, key)
 }
 
-func (f *facts) forget(key string) {
+func (f *facts) begin(key string, next fact) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.told, key)
+	if _, ok := f.told[key]; !ok {
+		f.told[key] = free
+	}
+	f.maybe[key] = next
 }
 
 func (f *facts) all() map[string]fact {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return maps.Clone(f.told)
+}
+
+// settle checks what s says about each key, and takes it for the truth.
+func (f *facts) settle(t *testing.T, s *filestore.Store) error {
+	for key, told := range f.told {
+		r, err := s.Lookup(t.Context(), key)
+		if err != nil {
+			return err
+		}
+		got := fact{r.State, string(r.Result), r.Fence}
+		if maybe, ok := f.maybe[key]; !told.is(got) && !(ok && maybe.is(got)) {
+			t.Errorf("%s: %.30v, but a caller was told %.30v, and the last call would have made it %.30v (%v)", key, got, told, maybe, ok)
+		}
+		f.tell(key, got)
+	}
+	return nil
 }
 
 func check(t *testing.T, s *filestore.Store, told map[string]fact) {
@@ -79,11 +106,13 @@ type disk struct {
 	mu   sync.Mutex
 	left int  // syncs until the process is killed
 	dead bool // it has been
+	busy bool // the store is open, so blocks are new
 
 	synced map[string][]byte // contents
 	listed map[string]bool   // names in the directory
 
 	cuts, torn, deleted, kills int
+	calls                      atomic.Int64
 }
 
 func newDisk(t *testing.T, seed uint64) *disk {
@@ -131,7 +160,12 @@ func (d *disk) sync(file *os.File) error {
 	d.cut(now)
 	d.cut(now)
 	if d.left--; d.left == 0 {
-		// What was written stays, but nothing says that it is on disk.
+		// What was written stays, but nothing says that it is on disk. The write
+		// itself may not have been over.
+		name := filepath.Base(file.Name())
+		if n := len(d.synced[name]); d.busy && len(now[name]) > n && d.rng.IntN(2) == 0 {
+			now[name] = now[name][:n+d.rng.IntN(len(now[name])-n)]
+		}
 		d.dir, d.dead = d.write(now), true
 		d.kills++
 		return errKilled
@@ -158,7 +192,7 @@ func (d *disk) sync(file *os.File) error {
 func (d *disk) cut(now map[string][]byte) {
 	d.cuts++
 	d.f.mu.Lock()
-	told, fence := maps.Clone(d.f.told), d.f.fence
+	f := &facts{told: maps.Clone(d.f.told), maybe: maps.Clone(d.f.maybe), fence: d.f.fence}
 	d.f.mu.Unlock()
 	left := map[string][]byte{}
 	names := maps.Clone(d.listed)
@@ -199,13 +233,15 @@ func (d *disk) cut(now map[string][]byte) {
 			d.t.Errorf("after a power cut: %v", err)
 			return
 		}
-		check(d.t, s, told)
+		if err := f.settle(d.t, s); err != nil {
+			d.t.Error(err)
+		}
 		key := fmt.Sprint("after ", i)
 		r, err := s.Acquire(d.t.Context(), key, "fp", time.Minute, time.Hour)
-		if err != nil || r.Fence <= fence {
-			d.t.Errorf("fence %d after %d (%v)", r.Fence, fence, err)
+		if err != nil || r.Fence <= f.fence {
+			d.t.Errorf("fence %d after %d (%v)", r.Fence, f.fence, err)
 		}
-		told[key], fence = fact{state: idempotency.InFlight}, r.Fence
+		f.tell(key, fact{state: idempotency.InFlight, fence: r.Fence})
 		s.Close()
 	}
 }
@@ -215,15 +251,20 @@ func (d *disk) cut(now map[string][]byte) {
 // tells which was started after another was killed, and found what that one had written.
 func TestPowerCut(t *testing.T) {
 	defer filestore.SetSegmentSize(1 << 10)()
-	cuts, torn, deleted, kills := 0, 0, 0, 0
+	cuts, torn, deleted, kills, calls := 0, 0, 0, 0, int64(0)
 	for seed := range uint64(6) {
 		d := newDisk(t, seed)
 		for round := range 9 {
 			d.left, d.dead = 1+d.rng.IntN(30), false
+			if d.rng.IntN(4) == 0 {
+				d.left = 1 + d.rng.IntN(3) // most likely while it starts
+			}
 			s, err := filestore.OpenWith(d.dir, d.sync)
 			if err == nil {
+				d.busy = true
 				err = d.work(s, round)
 				s.Close()
+				d.busy = false
 			}
 			if err != nil && !d.dead {
 				t.Fatalf("round %d: %v", round, err)
@@ -232,68 +273,102 @@ func TestPowerCut(t *testing.T) {
 				return
 			}
 		}
-		cuts, torn, deleted, kills = cuts+d.cuts, torn+d.torn, deleted+d.deleted, kills+d.kills
+		cuts, torn, deleted, kills, calls = cuts+d.cuts, torn+d.torn, deleted+d.deleted, kills+d.kills, calls+d.calls.Load()
 	}
-	t.Logf("%d power cuts, %d files with a part of a write, %d files deleted, %d kills", cuts, torn, deleted, kills)
-	if cuts < 500 || torn < 200 || deleted < 20 || kills < 20 {
+	t.Logf("%d power cuts, %d files with a part of a write, %d files deleted, %d kills, %d calls", cuts, torn, deleted, kills, calls)
+	if cuts < 500 || torn < 200 || deleted < 20 || kills < 20 || calls < 200 {
 		t.Error("too little was tried")
 	}
 }
 
+// work makes calls of every kind, at once but each on a key of its own.
 func (d *disk) work(s *filestore.Store, round int) error {
 	ctx, f := d.t.Context(), d.f
-	told := f.all()
-	for key := range f.keys {
-		r, err := s.Lookup(ctx, key)
-		if err != nil {
-			return err
-		}
-		got := fact{r.State, string(r.Result)}
-		if want, ok := told[key]; ok && got != want {
-			d.t.Errorf("%s: %v, but a caller was told %v", key, got, want)
-		}
-		f.tell(key, got)
+	if err := f.settle(d.t, s); err != nil {
+		return err
 	}
+	const long = 100 * time.Hour
 	var wg sync.WaitGroup
 	errs := make([]error, 6)
 	for w := range errs {
+		rng := rand.New(rand.NewPCG(d.rng.Uint64(), 0))
 		wg.Go(func() {
-			for i := range 8 {
-				key := fmt.Sprint(round, "-", w, "-", i)
-				ttl := time.Hour
-				if i%4 == 3 || round < 5 {
-					ttl = time.Millisecond // so that files get old, and holds are lost
+			tokens := map[string]string{}
+			for i := range 12 {
+				if round < 4 || rng.IntN(3) == 0 {
+					// Keys that nobody needs any more, so that files are deleted.
+					r, err := s.Acquire(ctx, fmt.Sprint("short ", round, w, i), "fp", 0, 0)
+					if err != nil {
+						errs[w] = err
+						return
+					}
+					f.mu.Lock()
+					f.fence = max(f.fence, r.Fence)
+					f.mu.Unlock()
+					continue
 				}
-				r, err := s.Acquire(ctx, key, "fp", ttl, 0)
+				key := fmt.Sprint(w, "-", rng.IntN(3))
+				old, ok := f.all()[key]
+				if !ok {
+					old = free
+				}
+				next, result := free, strings.Repeat(fmt.Sprint(rng.IntN(1000)), rng.IntN(300))
+				done := fact{idempotency.Done, result, old.fence}
+				token := tokens[key]
+				var err error
+				switch op := rng.IntN(4); {
+				case old.state == idempotency.Free, old.state == idempotency.Lapsed && op < 2:
+					lease := time.Duration(rng.IntN(2)) * long
+					next = fact{state: idempotency.InFlight}
+					if lease == 0 {
+						next.state = idempotency.Lapsed
+					}
+					f.begin(key, next)
+					var r idempotency.Record
+					if r, err = s.Acquire(ctx, key, "fp", lease, long); err != nil {
+						break
+					}
+					if r.State != idempotency.Acquired || r.TakenOver != (old.state == idempotency.Lapsed) || r.Vanished != old.fence {
+						d.t.Errorf("%s: %+v after %v", key, r, old)
+					}
+					tokens[key], next.fence = r.Token, r.Fence
+				case old.state == idempotency.Done, token == "" && old.state == idempotency.Lapsed:
+					var r idempotency.Record
+					if r, err = s.Lookup(ctx, key); err != nil {
+						break
+					}
+					if op == 0 {
+						f.begin(key, next)
+						err = s.Resolve(ctx, key, r, nil)
+						break
+					}
+					next = done
+					f.begin(key, next)
+					err = s.Resolve(ctx, key, r, []byte(result))
+				case token == "":
+					continue // held by a process that was killed
+				case op == 0:
+					next = done
+					f.begin(key, next)
+					err = s.Complete(ctx, key, token, []byte(result), long)
+				case op == 1:
+					f.begin(key, next)
+					err = s.Release(ctx, key, token)
+				default:
+					lease := time.Duration(op-2) * long
+					next = fact{state: idempotency.InFlight, fence: old.fence}
+					if lease == 0 {
+						next.state = idempotency.Lapsed
+					}
+					f.begin(key, next)
+					err = s.Extend(ctx, key, token, lease)
+				}
 				if err != nil {
 					errs[w] = err
 					return
 				}
-				f.mu.Lock()
-				f.fence = max(f.fence, r.Fence)
-				f.mu.Unlock()
-				if ttl == time.Hour {
-					f.tell(key, fact{state: idempotency.InFlight})
-				}
-				result := strings.Repeat(key, i*10)
-				// Until a change is over, both the old and the new state are right.
-				switch i % 4 {
-				case 0, 3:
-					f.forget(key)
-					err = s.Complete(ctx, key, r.Token, []byte(result), ttl)
-					if err == nil && ttl == time.Hour {
-						f.tell(key, fact{idempotency.Done, result})
-					}
-				case 1:
-					f.forget(key)
-					if err = s.Release(ctx, key, r.Token); err == nil {
-						f.tell(key, fact{state: idempotency.Free})
-					}
-				}
-				if err != nil && (ttl == time.Hour || err != idempotency.ErrNotHolder) {
-					errs[w] = err
-					return
-				}
+				f.tell(key, next)
+				d.calls.Add(1)
 			}
 		})
 	}
@@ -361,6 +436,17 @@ func TestNewDirectoryLasts(t *testing.T) {
 	}
 }
 
+// Someone else may have made the directory, in one that the server cannot read.
+func TestUnreadableParent(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "keys")
+	if err := errors.Join(os.Mkdir(dir, 0o700), os.Chmod(parent, 0o111)); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(parent, 0o700)
+	open(t, dir)
+}
+
 // A call that is told it did not get the key, as the store is closing, must not leave
 // it taken.
 func TestCloseDuringCalls(t *testing.T) {
@@ -414,7 +500,7 @@ func history(t *testing.T) (dir string, after []map[string]fact) {
 			if err := s.Complete(t.Context(), key, r.Token, []byte(key), time.Hour); err != nil {
 				t.Fatal(err)
 			}
-			f.tell(key, fact{idempotency.Done, key})
+			f.tell(key, fact{state: idempotency.Done, result: key})
 			after = append(after, f.all())
 		}
 	}
@@ -515,7 +601,7 @@ func TestSegments(t *testing.T) {
 			if err := s.Complete(ctx, key, r.Token, []byte(key), time.Hour); err != nil {
 				t.Fatal(err)
 			}
-			f.tell(key, fact{idempotency.Done, key})
+			f.tell(key, fact{state: idempotency.Done, result: key})
 		}
 	}
 	fill(60)
@@ -971,7 +1057,7 @@ func TestKilledProcess(t *testing.T) {
 			case "in-flight":
 				told[w[1]] = fact{state: idempotency.InFlight}
 			case "done":
-				told[w[1]] = fact{idempotency.Done, w[1]}
+				told[w[1]] = fact{state: idempotency.Done, result: w[1]}
 			default:
 				delete(told, w[1])
 			}

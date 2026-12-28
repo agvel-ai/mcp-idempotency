@@ -368,6 +368,19 @@ fixes. Most of these breaks came with the changes for speed.
 | after a lost connection, some drivers report that nothing was sent when it was, which left a key held by nobody | the store finds out | `TestBadConnection` |
 | with a stricter default isolation level in PostgreSQL, calls that met failed | the store asks for the level it needs | `TestStrictDefaultIsolation` |
 
+A fifth review attacked `filestore` and the code it shares with `sqlitestore`, and then
+attacked the fixes. None of this was ever released.
+
+| break | now | test |
+|---|---|---|
+| a server was killed between a write and its sync, and the next one told callers what it found; a power cut then lost it, or left a log that was refused as damaged | what is found is synced before it is used | `TestPowerCut` |
+| the same with a file of the log that was being deleted: the next start could find a gap | the directory is synced first | `TestKilledWhileDeleting` |
+| a new directory could be lost in a power cut if the server was killed right after making it | the next start syncs its parent | `TestNewDirectoryLasts` |
+| two callers could both settle the same unknown outcome, and the second overwrote the first | the second is refused | `TestStoreInManyFiles` |
+| a call that had just got its key was refused because the store was closing, and the key stayed taken (`sqlitestore` too) | it is told that it has the key | `TestCloseDuringCalls`, `TestCloseWhileWaiting` |
+| `Lookup` told of a key before the disk had it | it waits for the disk | `TestLookupWaitsForTheDisk` |
+| the store refused to start in a directory made by someone else, under one it cannot read | it starts | `TestUnreadableParent` |
+
 One finding is documented instead of fixed: if you change a tool's effect, calls that
 vanished before are treated by the new one.
 

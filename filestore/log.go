@@ -218,7 +218,9 @@ func (s *Store) deleteOld(now time.Time) error {
 // open locks the directory and reads the log. The last process may have been killed
 // before it had synced what is found here, so open does that first.
 func (s *Store) open() error {
-	if err := os.Mkdir(s.dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	err := os.Mkdir(s.dir, 0o700)
+	made := err == nil
+	if !made && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	lock, err := os.OpenFile(filepath.Join(s.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -237,11 +239,12 @@ func (s *Store) open() error {
 		return err
 	}
 	slices.Sort(paths)
-	unsure := s.dir // files may have been deleted
-	if len(paths) == 0 {
-		unsure = filepath.Dir(s.dir) // it may be new
+	if len(paths) > 0 {
+		err = s.syncDir(s.dir) // files may have been deleted
+	} else if err = s.syncDir(filepath.Dir(s.dir)); !made && errors.Is(err, fs.ErrPermission) {
+		err = nil // whoever made the directory for us has rights that we do not have
 	}
-	if err := s.syncDir(unsure); err != nil {
+	if err != nil {
 		return err
 	}
 	at := int64(fileHeader)
