@@ -8,6 +8,6 @@ says. Open an issue before a change to a guarantee, the wire contract, the
 For a pull request:
 
 - One change, with a test that fails without it.
-- [AGENTS.md](AGENTS.md) has the commands, the rules that may not break and the
+- [AGENTS.md](../AGENTS.md) has the commands, the rules that may not break and the
   traps. It is for people too.
 - Conventional Commits.

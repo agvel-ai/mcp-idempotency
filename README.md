@@ -122,7 +122,7 @@ Method, raw results, and where other tools are faster:
   answers, the wire contract for other languages
 - [Evaluation](docs/EVALUATION.md): measurements, comparisons, adversarial reviews
 - [Skill for coding agents](skills/mcp-idempotency/SKILL.md)
-- [Contributing](CONTRIBUTING.md), [security](SECURITY.md), [changelog](CHANGELOG.md)
+- [Contributing](.github/CONTRIBUTING.md), [security](.github/SECURITY.md), [changelog](CHANGELOG.md)
 
 Experimental. Tested on Go 1.26 and 1.27, PostgreSQL 14 and 18, and go-sdk v1.9.1.
 
