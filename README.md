@@ -69,6 +69,7 @@ It needs one store that all servers share:
 |---|---|
 | `postgresstore` | servers on several machines; tested on PostgreSQL 14 and 18 |
 | `sqlitestore` | servers on one machine |
+| `filestore` | one process, without a database; not on Windows, and no `Transactional` tools |
 | `NewMemoryStore` | one process; it forgets every key when it stops, and has no transactions |
 
 What it cannot do:
@@ -150,7 +151,7 @@ Server:
 ```go
 db, err := sql.Open("pgx", url) // any database/sql driver for PostgreSQL
 store, err := postgresstore.New(db, postgresstore.Options{}) // run postgresstore.Schema once first
-// or sqlitestore.Open("keys.db"), or idempotency.NewMemoryStore()
+// or sqlitestore.Open("keys.db"), filestore.Open("keys") or idempotency.NewMemoryStore()
 
 srv := mcp.NewServer(impl, nil)
 mcp.AddTool(srv, &mcp.Tool{Name: "transfer"}, transfer)
@@ -307,6 +308,13 @@ A `Transactional` tool has the file to itself while it runs, and processes that 
 file take turns, each waiting up to 5 seconds for the other. A call waits for its turn
 until its context ends, and is then answered as not started.
 
+`filestore` keeps an append-only log in a directory. Calls that wait for the disk
+at the same moment share one write and one sync, and a file of the log is deleted once every
+key in it has expired. Keys take about 190 bytes of memory each; results stay on disk.
+The process has the directory to itself, so a new version of a server cannot start
+until the old one has stopped. If the disk fails, or the log is damaged in a way that
+a crash cannot explain, the store refuses to work instead of forgetting keys.
+
 ## Wire contract
 
 | name | value |
@@ -358,7 +366,7 @@ commit cd77972). Most of the ideas in the first rows were theirs before they wer
 | the server asks the provider about an unknown outcome | yes | no | no |
 | a retry after the record is gone | refused, with a timed key | records are never deleted | runs again |
 | one key covers a call that stops to ask for input | yes | not mentioned | no |
-| stores | PostgreSQL, SQLite, memory | PostgreSQL | PostgreSQL, Redis, DynamoDB, memory |
+| stores | PostgreSQL, SQLite, files, memory | PostgreSQL | PostgreSQL, Redis, DynamoDB, memory |
 | language | Go | C# | TypeScript |
 
 mcp-retry-safe has Redis and DynamoDB, which this library does not. The
@@ -386,5 +394,5 @@ the canonical JSON for fingerprints is [RFC 8785](https://www.rfc-editor.org/rfc
 
 Experimental. Tested with `go test -race ./...` on Go 1.26 and 1.27, PostgreSQL 14
 and 18, and go-sdk v1.9.1. The SQLite driver, `modernc.org/sqlite`, needs no cgo and
-is compiled in only if you import `sqlitestore`. `postgresstore` brings no driver.
+is compiled in only if you import `sqlitestore`. `postgresstore` brings no driver, and `filestore` needs none.
 No licence has been chosen yet.
