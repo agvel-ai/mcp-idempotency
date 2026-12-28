@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Go 1.25" src="https://img.shields.io/badge/go-1.25-00ADD8">
+  <img alt="Go 1.26" src="https://img.shields.io/badge/go-1.26-00ADD8">
   <img alt="go-sdk v1.9.1" src="https://img.shields.io/badge/modelcontextprotocol%2Fgo--sdk-v1.9.1-0f172a">
   <img alt="status: experimental" src="https://img.shields.io/badge/status-experimental-f59e0b">
 </p>
@@ -89,7 +89,7 @@ or honest in every scenario. One rival
 comes close with four non-default settings and a durable store.
 
 Overhead of retry and dedupe on a write over the in-memory transport: about
-16 µs and 104 allocations per call with `MemoryStore`. `sqlitestore` adds about
+13 µs and 107 allocations per call with `MemoryStore`. `sqlitestore` adds about
 8 ms, two synced writes, on an Apple M4 Pro.
 
 ## Usage
@@ -129,6 +129,12 @@ func refund(ctx context.Context, req *mcp.CallToolRequest, in RefundIn) (*mcp.Ca
 A handler whose key is taken over by another call is cancelled with
 `ErrLeaseLost` as the context's cause.
 
+Report a failure with an error result: it is kept and replayed. A handler that
+returns a JSON-RPC error instead is answered with outcome unknown, because such
+an error may come from a server the tool called after it acted. The exception is
+a bare `*jsonrpc.Error` for invalid params or method not found, which means the
+call was refused. It releases the key, so never return one after acting.
+
 Client:
 
 ```go
@@ -144,8 +150,7 @@ cs.ListTools(ctx, nil) // Retry learns annotations and dedupe marks here
 ctx = idempotency.WithKey(ctx, idempotency.StepKey(runID, "refund-1"))
 res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "refund", Arguments: args})
 
-var unknown *idempotency.OutcomeUnknownError
-if errors.As(err, &unknown) {
+if unknown, ok := errors.AsType[*idempotency.OutcomeUnknownError](err); ok {
 	// The refund may or may not have happened. Look it up, or call again
 	// with WithKey(ctx, unknown.Key). Never call again with a new key.
 }
@@ -168,6 +173,10 @@ the client has not seen in `tools/list` is treated as a non-idempotent write.
 | connection closed | return it | return it | stop: outcome unknown | stop: outcome unknown |
 | other JSON-RPC error | return it | return it | return it | return it |
 
+An error on a retry speaks for that attempt only. If an earlier attempt got no
+answer, or found the key in progress, the caller gets outcome unknown instead of
+the error.
+
 "Server dedupes it" means the tool carries `Dedupe`'s mark in `tools/list`, or
 the client set `Dedupe: idempotency.DedupeAssumed`. Nothing a tool returns can
 grant that trust. Waits use capped exponential backoff with full jitter and
@@ -184,17 +193,23 @@ calls. Keys are not derived from arguments, which would merge such calls.
 |---|---|
 | first call | runs it, renewing the lease while it runs, and keeps the result for `TTL` |
 | duplicate while the first runs | waits up to `InFlightWait` for its result, then `-32061` |
-| duplicate after it finished | the stored result, byte for byte, with `_meta.idempotency-status: replayed` |
+| duplicate after it finished | the stored result, with `_meta.idempotency-status: replayed` |
 | same key, other tool or arguments | `-32062` conflict |
 | holder's lease lapsed (process died) | `-32063` outcome unknown by default; `TakeoverRerun` runs it again |
 | handler failed, was cancelled or panicked after it may have acted | `-32063` outcome unknown, kept for replay |
 | handler returned `_meta.retryable: true` | the key is released; a retry runs again |
+| call refused before it ran (unknown tool) | the error; the key is released |
 | store failed before running | `-32060` not started, safe to retry |
 | store failed after running | the result, with status `unrecorded` |
 | result too large, or not a tool result (a task handle) | returned once; a retry gets `-32065` |
 
 `MemoryStore` bounds itself with `MaxEntries` (new keys get `ErrStoreFull`
 past it) and sweeps lapsed leases after `LapsedRetention`.
+
+Processes that share a `sqlitestore` file take turns to write. With two stores
+open on one file and 8 callers writing nonstop, the slowest call took 3 seconds.
+The wait ends with the call's context, or after 5 seconds, and then the call is
+answered as not started.
 
 ## Wire contract
 
@@ -223,9 +238,9 @@ func TestMyStore(t *testing.T) {
 ```
 
 Each key's operations must be linearizable, and a holder keeps its key past
-its lease until another call takes it over. A `Complete` that returns an error
-should not have stored the result: `Dedupe` tries again, and would be told that
-another call took the key.
+its lease until another call takes it over. Keys hold bytes a client chose, a
+zero byte included. A write that returns an error should not have taken effect:
+`Dedupe` tries again, and would be told that another call took the key.
 
 ## Related work
 
@@ -242,7 +257,7 @@ the canonical JSON for fingerprints is [RFC 8785](https://www.rfc-editor.org/rfc
 
 ## Status
 
-Experimental. Tested with `go test -race ./...` on Go 1.25 and 1.27 and go-sdk
+Experimental. Tested with `go test -race ./...` on Go 1.26 and 1.27 and go-sdk
 v1.9.1. The SQLite driver, `modernc.org/sqlite`, needs no cgo and is compiled in
 only if you import `sqlitestore`.
 No licence has been chosen yet.

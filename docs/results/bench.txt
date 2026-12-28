@@ -1,10 +1,10 @@
-BenchmarkCall/read/plain-12         	    2000	     49800 ns/op	   31544 B/op	     324 allocs/op
-BenchmarkCall/read/retry-12         	    2000	     43216 ns/op	   31409 B/op	     323 allocs/op
-BenchmarkCall/write/plain-12        	    2000	     47223 ns/op	   33091 B/op	     367 allocs/op
-BenchmarkCall/write/retry+dedupe-12 	    2000	     62944 ns/op	   40508 B/op	     471 allocs/op
-BenchmarkReplay-12                  	    2000	     40605 ns/op	   31483 B/op	     300 allocs/op
-BenchmarkFingerprint/note=0B-12     	    2000	      1814 ns/op	    1840 B/op	      45 allocs/op
-BenchmarkFingerprint/note=1024B-12  	    2000	      5413 ns/op	    9134 B/op	      52 allocs/op
-BenchmarkFingerprint/note=16384B-12 	    2000	     53836 ns/op	  122135 B/op	      57 allocs/op
-BenchmarkMemoryStore-12             	    2000	       834.3 ns/op	     826 B/op	       7 allocs/op
-BenchmarkStore-12    	    2000	   8125414 ns/op
+BenchmarkCall/read/plain-12         	    2000	     43215 ns/op	   31538 B/op	     324 allocs/op
+BenchmarkCall/read/retry-12         	    2000	     43066 ns/op	   31392 B/op	     323 allocs/op
+BenchmarkCall/write/plain-12        	    2000	     46898 ns/op	   33095 B/op	     367 allocs/op
+BenchmarkCall/write/retry+dedupe-12 	    2000	     59797 ns/op	   40687 B/op	     474 allocs/op
+BenchmarkReplay-12                  	    2000	     39731 ns/op	   31539 B/op	     302 allocs/op
+BenchmarkFingerprint/note=0B-12     	    2000	      2011 ns/op	    1911 B/op	      48 allocs/op
+BenchmarkFingerprint/note=1024B-12  	    2000	      5553 ns/op	    9222 B/op	      55 allocs/op
+BenchmarkFingerprint/note=16384B-12 	    2000	     54251 ns/op	  122569 B/op	      60 allocs/op
+BenchmarkMemoryStore-12             	    2000	       781.7 ns/op	     834 B/op	       7 allocs/op
+BenchmarkStore-12    	    2000	   8128963 ns/op

@@ -21,6 +21,7 @@ Six instruments, each aimed at a different way to be wrong.
 | `TestCrashPoints` | the real library, with the first attempt's process killed at each point of a call's life | what a retry does after a crash, per takeover policy and handler kind |
 | `TestKilledProcess` in `sqlitestore` | the real library in a separate process, killed after its handler acted | whether a new process on the same file still knows the key |
 | `regression_test.go` | 22 attacks from an adversarial review of the first version | that each break stays fixed, or is an accepted, documented limit |
+| tests named in the second review below | the breaks a second review found | that each stays fixed |
 | `storetest` | any `Store` implementation | the store rules the middleware relies on |
 | `cmd/rivalbench` | the real library beside Go models of six other tools | how the policies compare on the same faults |
 
@@ -80,7 +81,7 @@ timeout ([raw](results/faultbench-timeouts.txt)):
 
 No strategy can finish a call that always outlives its timeout. What differs is
 the damage: blind retries charge 4,200 extra times, and no retry tells the agent
-that 200 charges which went through had failed. With keys and `Dedupe`, the
+that 600 charges which went through had failed. With keys and `Dedupe`, the
 interrupted calls are reported as outcome unknown, with their keys, and nothing
 runs twice.
 
@@ -129,13 +130,13 @@ two tenants using the same key; **g** two intended, identical calls.
 |---|---|---|---|---|---|---|---|---|
 | no retry | 165 false fail, 109 failed | 1000 dup | 300 false fail | 104 false fail | 104 false fail | clean | clean | clean |
 | blind retry | 222 dup | 1000 dup | 413 dup | 120 dup | 120 dup | clean | clean | clean |
-| mcp-resile (retry policy on writes) | 205 dup, 16 false fail, 1 failed | 1000 dup | 373 dup, 29 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
+| mcp-resile (retry policy on writes) | 206 dup, 16 false fail | 1000 dup | 383 dup, 21 false fail | 116 dup, 4 false fail | 116 dup, 4 false fail | clean | clean | clean |
 | **mcp-idempotency** (Scope by tenant, defaults) | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, TakeoverRerun | clean | clean | 300 unknown | 120 dup | 102 dup, 12 unknown | 1000 refused | clean | clean |
 | mcp-idempotency, SingleTenant on a shared server | clean | clean | 300 unknown | 120 dup | 102 unknown | 1000 refused | 1000 wrong | clean |
-| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 315 unknown | 102 unknown | 102 unknown | 1000 refused | clean | clean |
+| **mcp-idempotency, `sqlitestore`** (Scope by tenant, defaults) | clean | clean | 335 unknown | 102 unknown | 102 unknown | 1000 refused | clean | clean |
 | ogdevhq/mcp-retry-safe | clean | clean | 413 dup | 120 dup | 111 dup | 1000 refused | clean | clean |
-| tripl3tr3s, safest settings + keyed resend | clean | clean | 300 unknown | 120 dup | 99 unknown | 1000 refused | clean | clean |
+| tripl3tr3s, safest settings + keyed resend | clean | clean | 299 unknown, 1 false fail | 120 dup | 99 unknown | 1000 refused | clean | clean |
 | tripl3tr3s defaults + keyed resend | clean | clean | 413 dup | 120 dup | 99 unknown | 1000 refused | clean | clean |
 | krish-shahh/mcp-idempotent + blind client | clean | clean | 300 false fail | 120 dup | 99 unknown | 1000 wrong | 1000 wrong | 1000 wrong |
 | oscarbol09/mcp-redoubt (replay) + blind client | clean | 1000 false fail | 413 dup | 99 false fail | 99 false fail | clean | clean | 1000 wrong |
@@ -203,6 +204,20 @@ break it found. All 22 are kept in `regression_test.go`.
 | 20 | a task-style result released the key | recorded as run, result not kept |
 | 21 | a holder finishing just after its lease lapsed lost its result | a holder keeps its key until someone takes it over |
 | 22 | replayed wire bytes differed from the first answer | fixed with 15 |
+
+A second review attacked the library again once it had `sqlitestore`.
+
+| break | now | test |
+|---|---|---|
+| a tool that acted and then returned a JSON-RPC error, its own or one from a server it had called, released its key, and every retry ran it again | outcome unknown, unless the error is a bare refusal | `TestJSONRPCErrorFromHandler` |
+| after a lost response, an error on the retry ("the call was not run") was passed on as the answer to the call | outcome unknown, with the key | `TestLateErrorDoesNotSettleEarlierAttempt` |
+| a failed `Release` was ignored | retried, then reported as `unrecorded` | `TestReleaseFailure` |
+| processes opening a new SQLite file at once: some failed with "database is locked" | they wait for each other | `TestConcurrentFirstOpen` |
+| waiting for another process's lock on the file ignored the call's context | the wait ends with the context | `TestWaitForLockEndsWithContext` |
+| a lease or TTL started before the wait for that lock, so a short one could end before it was written | it starts when it is written | `TestTimesStartUnderLock` |
+| a path that is a link to nothing gave a database readable by everyone | refused | `TestFilesArePrivate` |
+| a `MemoryStore` made without `NewMemoryStore` panicked | the zero value works | `TestMemoryStoreZeroValue` |
+| `Fingerprint` ignored text after the JSON value | refused | `TestTrailingData` |
 
 ## Caveats
 
