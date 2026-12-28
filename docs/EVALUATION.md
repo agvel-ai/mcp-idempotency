@@ -13,7 +13,7 @@ darwin/arm64) over the SDK's in-memory transport. The commands are at the end.
 
 ## Method
 
-Six instruments, each aimed at a different way to be wrong.
+Seven instruments, each aimed at a different way to be wrong.
 
 | instrument | what it runs | what it can show |
 |---|---|---|
@@ -211,7 +211,7 @@ A second review attacked the library again once it had `sqlitestore`.
 |---|---|---|
 | a tool that acted and then returned a JSON-RPC error, its own or one from a server it had called, released its key, and every retry ran it again | outcome unknown, unless the error is a bare refusal | `TestJSONRPCErrorFromHandler` |
 | after a lost response, an error on the retry ("the call was not run") was passed on as the answer to the call | outcome unknown, with the key | `TestLateErrorDoesNotSettleEarlierAttempt` |
-| a failed `Release` was ignored | retried, then reported as `unrecorded` | `TestReleaseFailure` |
+| a failed `Release` was ignored | retried, then reported as `unrecorded`, or as outcome unknown if the tool had asked for input | `TestReleaseFailure`, `TestReleaseFailureAfterInputRequest` |
 | processes opening a new SQLite file at once: some failed with "database is locked" | they wait for each other | `TestConcurrentFirstOpen` |
 | waiting for another process's lock on the file ignored the call's context | the wait ends with the context | `TestWaitForLockEndsWithContext` |
 | a lease or TTL started before the wait for that lock, so a short one could end before it was written | it starts when it is written | `TestTimesStartUnderLock` |

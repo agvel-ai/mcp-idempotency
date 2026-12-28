@@ -129,11 +129,13 @@ func refund(ctx context.Context, req *mcp.CallToolRequest, in RefundIn) (*mcp.Ca
 A handler whose key is taken over by another call is cancelled with
 `ErrLeaseLost` as the context's cause.
 
-Report a failure with an error result: it is kept and replayed. A handler that
-returns a JSON-RPC error instead is answered with outcome unknown, because such
-an error may come from a server the tool called after it acted. The exception is
-a bare `*jsonrpc.Error` for invalid params or method not found, which means the
-call was refused. It releases the key, so never return one after acting.
+An error result is kept and replayed like any other. The SDK also turns an error
+from a handler added with `mcp.AddTool` into an error result, unless it is a bare
+`*jsonrpc.Error`. So a handler that cannot tell whether it acted should say so in
+its result, or return a bare `*jsonrpc.Error`, which `Dedupe` answers with
+outcome unknown. The exceptions are the codes for invalid params and method not
+found: they mean the call was refused and release the key, so never return one
+after acting.
 
 Client:
 
@@ -174,8 +176,8 @@ the client has not seen in `tools/list` is treated as a non-idempotent write.
 | other JSON-RPC error | return it | return it | return it | return it |
 
 An error on a retry speaks for that attempt only. If an earlier attempt got no
-answer, or found the key in progress, the caller gets outcome unknown instead of
-the error.
+answer, found the key in progress, or got one of `RetryableCodes`, the caller
+gets outcome unknown instead of the error.
 
 "Server dedupes it" means the tool carries `Dedupe`'s mark in `tools/list`, or
 the client set `Dedupe: idempotency.DedupeAssumed`. Nothing a tool returns can
@@ -196,7 +198,7 @@ calls. Keys are not derived from arguments, which would merge such calls.
 | duplicate after it finished | the stored result, with `_meta.idempotency-status: replayed` |
 | same key, other tool or arguments | `-32062` conflict |
 | holder's lease lapsed (process died) | `-32063` outcome unknown by default; `TakeoverRerun` runs it again |
-| handler failed, was cancelled or panicked after it may have acted | `-32063` outcome unknown, kept for replay |
+| handler returned a JSON-RPC error, was cancelled or panicked after it may have acted | `-32063` outcome unknown, kept for replay |
 | handler returned `_meta.retryable: true` | the key is released; a retry runs again |
 | call refused before it ran (unknown tool) | the error; the key is released |
 | store failed before running | `-32060` not started, safe to retry |
@@ -208,8 +210,9 @@ past it) and sweeps lapsed leases after `LapsedRetention`.
 
 Processes that share a `sqlitestore` file take turns to write. With two stores
 open on one file and 8 callers writing nonstop, the slowest call took 3 seconds.
-The wait ends with the call's context, or after 5 seconds, and then the call is
-answered as not started.
+Only the call's context bounds the whole wait: callers in one process queue
+first, and then each waits up to 5 seconds for the other process. A new call that
+gives up is answered as not started.
 
 ## Wire contract
 
