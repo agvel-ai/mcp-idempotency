@@ -272,6 +272,9 @@ func (s *Store) Begin(ctx context.Context, key, fingerprint string, _, keep time
 }
 
 func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Duration) (rec idempotency.Record, _ *sqltx.Claim, err error) {
+	if err := s.log.failed(); err != nil {
+		return rec, nil, err
+	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return rec, nil, err
@@ -296,6 +299,9 @@ func (s *Store) begin(ctx context.Context, key, fingerprint string, keep time.Du
 	}
 	if err != nil || rec.State != idempotency.Acquired {
 		c.Rollback()
+		if err == nil && rec.State == idempotency.Done {
+			err = s.log.sync() // the call that is done may still be waiting for it
+		}
 		return rec, nil, err
 	}
 	c.Save = func(ctx context.Context, result []byte) error {

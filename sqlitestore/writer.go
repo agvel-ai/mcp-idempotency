@@ -98,32 +98,57 @@ func (w *writer) transact(batch []*job) []*job {
 			more = false
 		}
 	}
-	now := time.Now()
 	mine := batch[:0]
 	for _, j := range batch {
-		if !j.taken.CompareAndSwap(false, true) {
-			continue
+		if j.taken.CompareAndSwap(false, true) {
+			mine = append(mine, j)
 		}
-		mine = append(mine, j)
+	}
+	if err != nil {
+		finish(mine, err)
+		return batch
+	}
+	if err = w.apply(tx, mine); err == nil || len(mine) == 1 {
+		finish(mine, err)
+		return batch
+	}
+	// Whatever is wrong may be wrong with one of them only, such as a result
+	// too large for what is left of the disk.
+	err = nil
+	for i := range mine {
+		one := mine[i : i+1]
+		if err == nil {
+			tx, err = w.db.BeginTx(w.ctx, nil)
+		}
 		if err != nil {
+			finish(one, err)
 			continue
 		}
+		finish(one, w.apply(tx, one))
+	}
+	return batch
+}
+
+// apply makes the changes of jobs in tx and ends it. An error means that none was
+// made.
+func (w *writer) apply(tx *sql.Tx, jobs []*job) error {
+	now := time.Now()
+	for _, j := range jobs {
 		// A change that finds its key in other hands has changed nothing. Any
-		// other error may leave it half made, so nobody's is kept.
+		// other error may leave it half made.
 		if j.err = j.do(w.ctx, tx, now); j.err != nil && j.err != idempotency.ErrNotHolder {
-			err = j.err
+			tx.Rollback()
+			return j.err
 		}
 	}
-	if err == nil {
-		err = tx.Commit()
-	} else if tx != nil {
-		tx.Rollback()
-	}
-	for _, j := range mine {
+	return tx.Commit()
+}
+
+func finish(jobs []*job, err error) {
+	for _, j := range jobs {
 		if err != nil {
 			j.err = err
 		}
 		close(j.over)
 	}
-	return batch
 }
