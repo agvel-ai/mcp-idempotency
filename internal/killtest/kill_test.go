@@ -413,6 +413,7 @@ func TestRandomKills(t *testing.T) {
 		}
 		for i := range perTool * len(tools) {
 			jobs <- i
+			time.Sleep(15 * time.Millisecond) // or it is over before anyone is killed
 		}
 		close(jobs)
 		wg.Wait()

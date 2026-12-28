@@ -22,6 +22,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ashwingopalsamy/mcp-idempotency"
@@ -38,9 +40,13 @@ import (
 // DefaultTable is the table used if [Options] names none.
 const DefaultTable = "mcp_idempotency_keys"
 
-// sweepLimit bounds how many expired rows one Acquire deletes, so the first
-// call after a long pause does not pay for all of them.
-const sweepLimit = 100
+// One call in sweepEvery deletes up to sweepLimit expired rows: more than are
+// added, but few enough that the first call after a long pause does not pay for
+// all of them.
+const (
+	sweepEvery = 32
+	sweepLimit = 100
+)
 
 // Options configures [New].
 type Options struct {
@@ -53,7 +59,8 @@ type Options struct {
 // [New].
 type Store struct {
 	db    *sql.DB
-	table string // quoted
+	table string        // quoted
+	calls atomic.Uint64 // counts towards sweepEvery
 }
 
 var _ idempotency.TxStore = (*Store)(nil)
@@ -162,9 +169,55 @@ func (s *Store) peek(ctx context.Context, q querier, key, suffix string) (r row,
 	return r, nil
 }
 
-// claim takes the key if it may. The transaction it runs in then holds the
-// key's lock until it ends.
-func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint string, lease, keep time.Duration) (idempotency.Record, error) {
+// quick settles the two common cases in one statement: it takes a key that has
+// no row, or reads the row of one that is done or held. ok is false in all other
+// cases, which are for claim. stall, unless empty, becomes the transaction's
+// idle_in_transaction_session_timeout if the key is taken.
+//
+// Like claim, it inserts only under the key's lock.
+func (s *Store) quick(ctx context.Context, q querier, key, fingerprint, token string, lease, keep time.Duration, stall string) (rec idempotency.Record, ok bool, err error) {
+	var took, done bool
+	var set sql.NullString
+	err = q.QueryRowContext(ctx, `WITH took AS (
+			INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
+			SELECT $1::bytea, $2::text, $3::text, `+after("$4")+`, `+after("$5")+`
+			WHERE pg_try_advisory_xact_lock($6)
+			ON CONFLICT (key) DO NOTHING
+			RETURNING fence, fingerprint
+		)
+		SELECT true, false, fence, fingerprint, NULL::bytea, clock_timestamp(),
+			CASE WHEN $7::text <> '' THEN set_config('idle_in_transaction_session_timeout', $7::text, true) END
+		FROM took
+		UNION ALL
+		SELECT false, done, fence, fingerprint, result, clock_timestamp(), NULL
+		FROM `+s.table+`
+		WHERE key = $1::bytea AND forget_at > clock_timestamp() AND (done OR until > clock_timestamp())
+			AND NOT EXISTS (SELECT FROM took)`,
+		[]byte(key), fingerprint, token, micros(lease), micros(lease)+micros(keep), s.lockID(key), stall).
+		Scan(&took, &done, &rec.Fence, &rec.Fingerprint, &rec.Result, &rec.Now, &set)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return idempotency.Record{}, false, nil
+	case err != nil:
+		return idempotency.Record{}, false, err
+	case took:
+		rec.State, rec.Token = idempotency.Acquired, token
+	case done:
+		rec.State = idempotency.Done
+	default:
+		rec.State = idempotency.InFlight
+	}
+	return rec, true, nil
+}
+
+// idleTimeout is d as a value for idle_in_transaction_session_timeout.
+func idleTimeout(d time.Duration) string {
+	return strconv.FormatInt(min(max(d.Milliseconds(), 1), math.MaxInt32), 10)
+}
+
+// claim takes the key if it may, in as many steps as it needs. The transaction
+// it runs in then holds the key's lock until it ends.
+func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint, token string, lease, keep time.Duration) (idempotency.Record, error) {
 	var locked bool
 	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, s.lockID(key)).Scan(&locked); err != nil {
 		return idempotency.Record{}, err
@@ -178,7 +231,7 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint string, 
 	if err != nil {
 		return idempotency.Record{}, err
 	}
-	rec := idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: rand.Text()}
+	rec := idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: token}
 	switch {
 	case r.State == idempotency.Free:
 	case r.State == idempotency.Lapsed && r.Fingerprint == fingerprint:
@@ -195,53 +248,121 @@ func (s *Store) claim(ctx context.Context, tx *sql.Tx, key, fingerprint string, 
 	return rec, err
 }
 
-// sweep deletes some expired rows. Rows that others are looking at can wait.
-func (s *Store) sweep(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key IN (
-		SELECT key FROM `+s.table+` WHERE forget_at <= clock_timestamp() LIMIT $1 FOR UPDATE SKIP LOCKED)`, sweepLimit)
+// sweep deletes some expired rows, if it is this call's turn. Rows that others
+// are looking at can wait.
+func (s *Store) sweep(ctx context.Context, db execer) error {
+	if s.calls.Add(1)%sweepEvery != 1 {
+		return nil
+	}
+	_, err := db.ExecContext(ctx, `DELETE FROM `+s.table+` WHERE key IN (
+		SELECT key FROM `+s.table+` WHERE forget_at <= clock_timestamp() AND until <= clock_timestamp()
+		LIMIT $1 FOR UPDATE SKIP LOCKED)`, sweepLimit)
 	return err
 }
 
 // Acquire implements [idempotency.Store].
-func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (rec idempotency.Record, err error) {
-	err = s.within(ctx, func(tx *sql.Tx) error {
-		rec, err = s.claim(ctx, tx, key, fingerprint, lease, keep)
-		if err != nil || rec.State != idempotency.Acquired {
-			return err
-		}
-		return s.sweep(ctx, tx)
-	})
-	if err != nil && rec.State == idempotency.Acquired {
-		// The claim may be committed, and only the answer lost.
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
-		defer cancel()
-		held := false
-		look := func(_ *sql.Tx, r row) error {
-			held = r.token == rec.Token
-			return nil
-		}
-		// What lost the answer may take a moment to pass.
-		sErr := s.settled(sctx, key, look)
-		for pause := 20 * time.Millisecond; sErr != nil && sctx.Err() == nil; pause *= 2 {
-			time.Sleep(pause)
-			sErr = s.settled(sctx, key, look)
-		}
-		switch {
-		case sErr != nil:
-			err = fmt.Errorf("%w; finding out if the key is held: %w", err, sErr)
-		case held:
-			return rec, nil
-		}
-	}
+func (s *Store) Acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (idempotency.Record, error) {
+	rec, err := s.acquire(ctx, key, fingerprint, lease, keep)
 	if err != nil {
 		return idempotency.Record{}, wrap("acquire", err)
 	}
 	return rec, nil
 }
 
-// settleTimeout bounds how long Acquire takes to find out what became of a
-// commit without an answer.
+func (s *Store) acquire(ctx context.Context, key, fingerprint string, lease, keep time.Duration) (idempotency.Record, error) {
+	if err := s.sweep(ctx, s.db); err != nil {
+		return idempotency.Record{}, err
+	}
+	token := rand.Text()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return idempotency.Record{}, err
+	}
+	rec, ok, err := s.quick(ctx, conn, key, fingerprint, token, lease, keep, "")
+	conn.Close()
+	switch {
+	case ok:
+		return rec, nil
+	case err != nil && !undone(err):
+		return s.lostClaim(ctx, key, fingerprint, token, err)
+	}
+	err = s.within(ctx, func(tx *sql.Tx) error {
+		rec, err = s.claim(ctx, tx, key, fingerprint, token, lease, keep)
+		return err
+	})
+	if err != nil && rec.State == idempotency.Acquired {
+		held, err := s.lostClaim(ctx, key, fingerprint, token, err)
+		if err != nil {
+			return idempotency.Record{}, err
+		}
+		rec.Fence, rec.Now = held.Fence, held.Now
+		return rec, nil
+	}
+	return rec, err
+}
+
+// undone reports whether err proves that a statement run on its own changed
+// nothing: the driver never sent it, or the database refused it. An error that
+// may also come after the commit, when the session is cut off, proves nothing.
+func undone(err error) bool {
+	if errors.Is(err, driver.ErrBadConn) {
+		return true
+	}
+	// Drivers for PostgreSQL agree on this method.
+	var e interface{ SQLState() string }
+	if !errors.As(err, &e) {
+		return false
+	}
+	state := e.SQLState()
+	for _, cut := range []string{"08", "40003", "57P", "58", "XX"} {
+		if strings.HasPrefix(state, cut) {
+			return false
+		}
+	}
+	return state != ""
+}
+
+// settleTimeout bounds how long Acquire takes to find out what became of a claim
+// without an answer.
 const settleTimeout = 5 * time.Second
+
+// lostClaim finds out what became of a claim that failed with cause, which does
+// not say if it was committed. If it was, the call holds the key after all.
+//
+// If not, it may still be on its way to the database. An expired row then keeps
+// it from taking the key for a call that has given up: a claim in one statement
+// does not touch a key that has a row.
+func (s *Store) lostClaim(ctx context.Context, key, fingerprint, token string, cause error) (idempotency.Record, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	var rec idempotency.Record
+	look := func(tx *sql.Tx, r row) error {
+		if r.token == token {
+			rec = idempotency.Record{State: idempotency.Acquired, Fingerprint: fingerprint, Token: token, Fence: r.Fence}
+			return tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&rec.Now)
+		}
+		if r.State != idempotency.Free {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO `+s.table+` (key, fingerprint, token, until, forget_at)
+			VALUES ($1, $2, $3, `+after("$4")+`, clock_timestamp())
+			ON CONFLICT (key) DO UPDATE SET until = excluded.until`, []byte(key), fingerprint, token, micros(time.Minute))
+		return err
+	}
+	// What lost the answer may take a moment to pass.
+	err := s.settled(ctx, key, look)
+	for pause := 20 * time.Millisecond; err != nil && ctx.Err() == nil; pause *= 2 {
+		time.Sleep(pause)
+		err = s.settled(ctx, key, look)
+	}
+	switch {
+	case err != nil:
+		return idempotency.Record{}, fmt.Errorf("%w; finding out if the key is held: %w", cause, err)
+	case rec.State != idempotency.Acquired:
+		return idempotency.Record{}, cause
+	}
+	return rec, nil
+}
 
 // settled calls fn with the key's row once no transaction holds the key: a
 // session whose connection was lost may still be busy committing.
@@ -281,13 +402,16 @@ func (s *Store) Begin(ctx context.Context, key, fingerprint string, lease, keep 
 	c := &sqltx.Claim{Tx: tx, End: cancel}
 	// The claim is a hold that has lapsed already. Nobody sees it, unless the
 	// tool commits on its own: then the key is found abandoned, not free.
-	rec, err := s.claim(ctx, tx, key, fingerprint, 0, keep)
-	if err == nil && rec.State == idempotency.Acquired {
-		_, err = tx.ExecContext(ctx, `SELECT set_config('idle_in_transaction_session_timeout', $1, true)`,
-			strconv.FormatInt(min(max(lease.Milliseconds(), 1), math.MaxInt32), 10))
-		if err == nil {
-			err = c.Mark(ctx)
+	token := rand.Text()
+	rec, ok, err := s.quick(ctx, tx, key, fingerprint, token, 0, keep, idleTimeout(lease))
+	if err == nil && !ok {
+		rec, err = s.claim(ctx, tx, key, fingerprint, token, 0, keep)
+		if err == nil && rec.State == idempotency.Acquired {
+			_, err = tx.ExecContext(ctx, `SELECT set_config('idle_in_transaction_session_timeout', $1, true)`, idleTimeout(lease))
 		}
+	}
+	if err == nil && rec.State == idempotency.Acquired {
+		err = c.Mark(ctx)
 	}
 	if err != nil || rec.State != idempotency.Acquired {
 		c.Rollback()

@@ -78,11 +78,16 @@ var mutants = []mutant{
 	{"postgres: two calls can claim a key at once", "postgresstore/postgresstore.go", "	if !locked {", "	if false {", pg, "TestStore|TestTxStore"},
 	{"postgres: a lookup misses a running transaction", "postgresstore/postgresstore.go", "			if !free {", "			if false {", pg, "TestTxStore"},
 	{"postgres: another call's commit counts as this one's", "postgresstore/postgresstore.go", "if r.token != rec.Token {", "if false {", pg, "Stalled"},
-	{"postgres: a stalled transaction holds its key for good", "postgresstore/postgresstore.go", "min(max(lease.Milliseconds(), 1), math.MaxInt32)", "min(0, math.MaxInt32)", pg, "Stalled"},
+	{"postgres: a stalled transaction holds its key for good", "postgresstore/postgresstore.go", "min(max(d.Milliseconds(), 1), math.MaxInt32)", "min(0, math.MaxInt32)", pg, "Stalled"},
 	{"postgres: a lost answer to a commit is not looked up", "postgresstore/postgresstore.go", "			committed = true\n", "", pg, "TestTxStore|LostAnswer"},
-	{"postgres: a lost answer to a claim leaves the key held", "postgresstore/postgresstore.go", "		case held:\n", "		case held && false:\n", pg, "LostAnswer"},
+	{"postgres: a lost answer to a claim leaves the key held", "postgresstore/postgresstore.go", "if r.token == token {", "if false {", pg, "LostAnswer"},
+	{"postgres: a quick claim ignores a running transaction", "postgresstore/postgresstore.go", "WHERE pg_try_advisory_xact_lock($6)", "WHERE $6::bigint IS NOT NULL", pg, "TestTxStore"},
+	{"postgres: a lapsed hold looks live", "postgresstore/postgresstore.go", "AND (done OR until > clock_timestamp())", "AND (done OR true)", pg, "TestStore"},
+	{"postgres: a claim that arrives late holds the key", "postgresstore/postgresstore.go", "		if r.State != idempotency.Free {", "		if true {", pg, "LateClaim"},
+	{"postgres: a sweep lets a late claim through", "postgresstore/postgresstore.go", "WHERE forget_at <= clock_timestamp() AND until <= clock_timestamp()", "WHERE forget_at <= clock_timestamp()", pg, "LateClaim"},
+	{"postgres: claims that clash fail", "postgresstore/postgresstore.go", "	return state != \"\"", "	return false", pg, "Strict|Refused"},
 	{"postgres: a resolve overwrites whatever is there", "postgresstore/postgresstore.go", "AND result IS NOT DISTINCT FROM $4", "AND $4::bytea IS NOT DISTINCT FROM $4", pg, "TestStore"},
-	{"postgres: expired rows pile up", "postgresstore/postgresstore.go", "		return s.sweep(ctx, tx)\n	}\n	c.Settle", "		return nil\n	}\n	c.Settle", pg, "Swept"},
+	{"postgres: expired rows pile up", "postgresstore/postgresstore.go", "	if s.calls.Add(1)%sweepEvery != 1 {", "	if true {", pg, "Swept"},
 }
 
 func main() {

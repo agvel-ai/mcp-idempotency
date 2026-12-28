@@ -6,8 +6,10 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -158,16 +160,211 @@ func TestLostConnection(t *testing.T) {
 	}
 }
 
+// What clients do most takes one round trip: claiming a new key, and learning
+// that a key is done or held.
+func TestRoundTrips(t *testing.T) {
+	db, lossy := openLossy(t)
+	s, _ := newStore(t, db)
+	ctx := t.Context()
+	if _, err := s.Acquire(ctx, "first", "fp", time.Minute, time.Hour); err != nil { // this one also sweeps
+		t.Fatal(err)
+	}
+	acquire := func(want idempotency.State) idempotency.Record {
+		t.Helper()
+		before := lossy.trips.Load()
+		r, err := s.Acquire(ctx, "k", "fp", time.Minute, time.Hour)
+		if err != nil || r.State != want {
+			t.Fatalf("Acquire: %+v, %v, want %v", r, err, want)
+		}
+		if n := lossy.trips.Load() - before; n != 1 {
+			t.Errorf("%v took %d round trips", want, n)
+		}
+		return r
+	}
+	r := acquire(idempotency.Acquired)
+	acquire(idempotency.InFlight)
+	if err := s.Complete(ctx, "k", r.Token, []byte(`{}`), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	acquire(idempotency.Done)
+}
+
+// However claims, releases and expiries fall together, a key has one holder at
+// a time, and each holder's fence is higher than the last one's.
+func TestHoldersNeverOverlap(t *testing.T) {
+	db := openDB(t)
+	db.SetMaxOpenConns(16)
+	s, _ := newStore(t, db)
+	ctx := t.Context()
+	var mu sync.Mutex
+	held, fences := map[string]bool{}, map[string]uint64{}
+	take := func(key string, r idempotency.Record) {
+		mu.Lock()
+		defer mu.Unlock()
+		if held[key] || r.Fence <= fences[key] {
+			t.Errorf("%s: fence %d after %d, held: %v", key, r.Fence, fences[key], held[key])
+		}
+		held[key], fences[key] = true, r.Fence
+	}
+	drop := func(key string) {
+		mu.Lock()
+		defer mu.Unlock()
+		held[key] = false
+	}
+	var wg sync.WaitGroup
+	var claims atomic.Int64
+	for w := range 16 {
+		wg.Go(func() {
+			for i := range 150 {
+				key := fmt.Sprint("k", (w+i)%3)
+				if i%3 == 0 {
+					r, tx, err := s.Begin(ctx, key, "fp", time.Minute, time.Millisecond)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if r.State == idempotency.Acquired {
+						claims.Add(1)
+						take(key, r)
+						drop(key)
+						if i%2 == 0 {
+							err = tx.Commit(ctx, []byte(`{}`))
+						} else {
+							err = tx.Rollback()
+						}
+						if err != nil {
+							t.Error(err)
+						}
+					}
+					continue
+				}
+				r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Millisecond)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if r.State == idempotency.Acquired {
+					claims.Add(1)
+					take(key, r)
+					drop(key)
+					if i%2 == 0 {
+						err = s.Complete(ctx, key, r.Token, []byte(`{}`), time.Millisecond)
+					} else {
+						err = s.Release(ctx, key, r.Token)
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if claims.Load() < 100 {
+		t.Errorf("only %d claims", claims.Load())
+	}
+}
+
+// A claim whose caller has given up may still reach the database later. It must
+// not take the key for a call that will never run.
+func TestLateClaimTakesNothing(t *testing.T) {
+	db, lossy := openLossy(t)
+	s, table := newStore(t, db)
+	ctx := t.Context()
+	for _, retried := range []bool{false, true} {
+		key := fmt.Sprint("retried ", retried)
+		lossy.delay.Store(true)
+		if r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour); err == nil {
+			t.Fatalf("Acquire without an answer: %+v", r)
+		}
+		var first idempotency.Record
+		if retried {
+			first = acquired(t, s, key)
+		}
+		// The first call of another server sweeps the table in between.
+		other, err := postgresstore.New(db, postgresstore.Options{Table: table})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acquired(t, other, "other for "+key)
+		lossy.arrive(t)
+		if !retried {
+			if r, err := s.Lookup(ctx, key); err != nil || r.State != idempotency.Free {
+				t.Fatalf("the late claim left %+v, %v", r, err)
+			}
+			acquired(t, s, key)
+			continue
+		}
+		if err := s.Complete(ctx, key, first.Token, []byte(`{}`), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func acquired(t *testing.T, s *postgresstore.Store, key string) idempotency.Record {
+	t.Helper()
+	r, err := s.Acquire(t.Context(), key, "fp", time.Minute, time.Hour)
+	if err != nil || r.State != idempotency.Acquired || r.TakenOver {
+		t.Fatalf("Acquire: %+v, %v", r, err)
+	}
+	return r
+}
+
+// When the database refuses a claim there is nothing to find out, so the error
+// comes at once.
+func TestRefusedClaimFailsAtOnce(t *testing.T) {
+	db := openDB(t)
+	s, err := postgresstore.New(db, postgresstore.Options{Table: "no_such_table"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Lookup(t.Context(), "k") // open a connection
+	began := time.Now()
+	if r, err := s.Acquire(t.Context(), "k", "fp", time.Minute, time.Hour); err == nil {
+		t.Fatalf("Acquire: %+v", r)
+	}
+	if d := time.Since(began); d > 2*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
+// Under a stricter default isolation level, claims that meet do not fail.
+func TestStrictDefaultIsolation(t *testing.T) {
+	url := os.Getenv("IDEMPOTENCY_TEST_POSTGRES")
+	cfg, err := pgx.ParseConfig(url)
+	if url == "" || err != nil {
+		t.Skip("IDEMPOTENCY_TEST_POSTGRES is not set: ", err)
+	}
+	cfg.RuntimeParams["default_transaction_isolation"] = "serializable"
+	db := stdlib.OpenDB(*cfg)
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(8)
+	s, _ := newStore(t, db)
+	for i := range 30 {
+		var wg sync.WaitGroup
+		var won atomic.Int64
+		for range 8 {
+			wg.Go(func() {
+				r, err := s.Acquire(t.Context(), fmt.Sprint(i), "fp", time.Minute, time.Hour)
+				if err != nil {
+					t.Error(err)
+				}
+				if r.State == idempotency.Acquired {
+					won.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		if won.Load() != 1 {
+			t.Fatalf("%d winners", won.Load())
+		}
+	}
+}
+
 // The server commits, but its answer never comes. The store finds out that it
 // did, instead of leaving a key held that nobody knows of.
 func TestLostAnswerToCommit(t *testing.T) {
-	cfg, err := pgx.ParseConfig(os.Getenv("IDEMPOTENCY_TEST_POSTGRES"))
-	if os.Getenv("IDEMPOTENCY_TEST_POSTGRES") == "" || err != nil {
-		t.Skip("IDEMPOTENCY_TEST_POSTGRES is not set: ", err)
-	}
-	lossy := &lossyConnector{Connector: stdlib.GetConnector(*cfg)}
-	db := sql.OpenDB(lossy)
-	t.Cleanup(func() { db.Close() })
+	db, lossy := openLossy(t)
 	s, e := newTx(t, db)
 	ctx := t.Context()
 
@@ -178,13 +375,14 @@ func TestLostAnswerToCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		lossy.lose.Store(true)
+		lossy.lose.Store(takeover) // a takeover needs a transaction
+		lossy.loseClaim.Store(!takeover)
 		lossy.outage.Store(3)
 		r, err := s.Acquire(ctx, key, "fp", time.Minute, time.Hour)
-		if err != nil || r.State != idempotency.Acquired || r.TakenOver != takeover {
+		if err != nil || r.State != idempotency.Acquired || r.TakenOver != takeover || r.Fence == 0 || r.Now.IsZero() {
 			t.Fatalf("Acquire: %+v, %v", r, err)
 		}
-		if lossy.lose.Load() {
+		if lossy.lose.Load() || lossy.loseClaim.Load() || lossy.outage.Load() >= 0 {
 			t.Fatal("no answer was lost")
 		}
 		if err := s.Complete(ctx, key, r.Token, []byte(`{}`), time.Hour); err != nil {
@@ -208,12 +406,29 @@ func TestLostAnswerToCommit(t *testing.T) {
 	}
 }
 
-// lossyConnector makes connections that lose the answer to one commit, and then
-// cannot begin a few transactions.
+// lossyConnector makes connections that count their round trips and fail on
+// request.
 type lossyConnector struct {
 	driver.Connector
-	lose   atomic.Bool
-	outage atomic.Int64
+	trips     atomic.Int64
+	loseClaim atomic.Bool  // lose the answer to the next claim in one statement
+	lose      atomic.Bool  // lose the answer to the next commit
+	outage    atomic.Int64 // then fail to begin this many transactions
+	delay     atomic.Bool  // hold back the next claim until arrive
+	late      func(context.Context) error
+}
+
+func openLossy(t *testing.T) (*sql.DB, *lossyConnector) {
+	t.Helper()
+	url := os.Getenv("IDEMPOTENCY_TEST_POSTGRES")
+	cfg, err := pgx.ParseConfig(url)
+	if url == "" || err != nil {
+		t.Skip("IDEMPOTENCY_TEST_POSTGRES is not set: ", err)
+	}
+	c := &lossyConnector{Connector: stdlib.GetConnector(*cfg)}
+	db := sql.OpenDB(c)
+	t.Cleanup(func() { db.Close() })
+	return db, c
 }
 
 func (c *lossyConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -224,13 +439,66 @@ func (c *lossyConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return lossyConn{conn.(*stdlib.Conn), c}, nil
 }
 
+// arrive lets the claim that was held back reach the database.
+func (c *lossyConnector) arrive(t *testing.T) {
+	t.Helper()
+	if c.late == nil {
+		t.Fatal("no claim was held back")
+	}
+	if err := c.late(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c.late = nil
+}
+
 type lossyConn struct {
 	*stdlib.Conn
 	c *lossyConnector
 }
 
+func (c lossyConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.c.trips.Add(1)
+	return c.Conn.ExecContext(ctx, query, args)
+}
+
+func (c lossyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.c.trips.Add(1)
+	if !strings.HasPrefix(query, "WITH took") {
+		return c.Conn.QueryContext(ctx, query, args)
+	}
+	run := func(ctx context.Context, conn driver.QueryerContext) error {
+		rows, err := conn.QueryContext(ctx, query, args)
+		if err != nil {
+			return err
+		}
+		if err := rows.Next(make([]driver.Value, len(rows.Columns()))); err != nil && err != io.EOF {
+			return err
+		}
+		return rows.Close()
+	}
+	switch {
+	case c.c.delay.CompareAndSwap(true, false):
+		c.c.late = func(ctx context.Context) error {
+			conn, err := c.c.Connector.Connect(ctx)
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			return run(ctx, conn.(*stdlib.Conn))
+		}
+		return nil, errors.New("connection lost")
+	case c.c.loseClaim.CompareAndSwap(true, false):
+		if err := run(ctx, c.Conn); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("connection lost")
+	}
+	return c.Conn.QueryContext(ctx, query, args)
+}
+
 func (c lossyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if !c.c.lose.Load() && c.c.outage.Add(-1) >= 0 {
+	c.c.trips.Add(1)
+	if !c.c.lose.Load() && !c.c.loseClaim.Load() && c.c.outage.Add(-1) >= 0 {
 		return nil, errors.New("the database is starting up")
 	}
 	tx, err := c.Conn.BeginTx(ctx, opts)
@@ -259,11 +527,33 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 		FROM generate_series(1, 250) AS n`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Acquire(ctx, "a", "fp", time.Minute, time.Hour); err != nil {
+	left := func() (n int) {
+		if err := db.QueryRow(`SELECT count(*) FROM ` + table + ` WHERE key LIKE 'old%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The first call of a server sweeps, for servers that never see many.
+	r, err := s.Acquire(ctx, "a", "fp", time.Minute, time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"b", "c"} { // a transaction sweeps too
-		_, tx, err := s.Begin(ctx, k, "fp", time.Minute, time.Hour)
+	if n := left(); n != 150 {
+		t.Fatalf("%d expired rows after the first call, want 150", n)
+	}
+	for range 32 {
+		if err := s.Release(ctx, "a", r.Token); err != nil {
+			t.Fatal(err)
+		}
+		if r, err = s.Acquire(ctx, "a", "fp", time.Minute, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := left(); n != 50 {
+		t.Fatalf("%d expired rows after 33 calls, want 50", n)
+	}
+	for i := range 32 { // a transaction sweeps too
+		_, tx, err := s.Begin(ctx, fmt.Sprint("tx", i), "fp", time.Minute, time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -271,12 +561,8 @@ func TestExpiredRowsAreSwept(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 3 {
-		t.Fatalf("%d rows left, want 3", n)
+	if n := left(); n != 0 {
+		t.Fatalf("%d expired rows after 65 calls, want none", n)
 	}
 }
 
